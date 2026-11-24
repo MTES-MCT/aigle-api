@@ -7,7 +7,11 @@ from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView
 
-from core.serializers.auth import CustomTokenObtainPairSerializer
+from core.serializers.auth import (
+    CustomTokenObtainPairSerializer,
+    ProConnectLoginInputSerializer,
+)
+from core.services.proconnect import ProConnectError, ProConnectService
 
 
 class CustomTokenObtainPairView(TokenObtainPairView):
@@ -44,3 +48,64 @@ class LogoutView(APIView):
                 pass
 
         return Response(status=status.HTTP_205_RESET_CONTENT)
+
+
+def proconnect_error_response(error: ProConnectError) -> Response:
+    return Response(
+        {"detail": error.message, "code": error.code}, status=error.status_code
+    )
+
+
+class ProConnectView(APIView):
+    """Empreintes SHA-256 des adresses des super-administrateurs, vide si ProConnect est
+    inactif : le formulaire de connexion leur montre le bouton ProConnect à la place du mot
+    de passe, sans que le dépôt public ni le front ne contiennent les adresses."""
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    # Chaque affichage du formulaire l'appelle : sous le seau "anon", que partagent les
+    # agents derrière une même IP, il épuiserait leurs réinitialisations de mot de passe,
+    # et un super-administrateur limité ne verrait plus le bouton. Réponse statique.
+    throttle_classes = []
+
+    def get(self, request):
+        return Response({"email_hashes": ProConnectService.email_hashes()})
+
+
+class ProConnectAuthorizeView(APIView):
+    """URL où envoyer le navigateur pour se connecter avec ProConnect."""
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def get(self, request):
+        try:
+            return Response(ProConnectService.start())
+        except ProConnectError as error:
+            return proconnect_error_response(error)
+
+
+class ProConnectLoginView(APIView):
+    """Échange le retour de ProConnect contre la paire de jetons d'une connexion par mot de passe."""
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "login"
+
+    def post(self, request):
+        serializer = ProConnectLoginInputSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            login = ProConnectService.login(**serializer.validated_data)
+        except ProConnectError as error:
+            return proconnect_error_response(error)
+
+        return Response(
+            {
+                "access": login.access,
+                "refresh": login.refresh,
+                "logout_url": login.logout_url,
+            }
+        )

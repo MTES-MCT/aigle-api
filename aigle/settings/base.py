@@ -160,10 +160,11 @@ AUTH_PASSWORD_VALIDATORS = [
     },
 ]
 
+# Refusent le mot de passe et les jetons sans ProConnect aux super-administrateurs.
+AUTHENTICATION_BACKENDS = ["core.utils.authentication.PasswordBackend"]
+
 REST_FRAMEWORK = {
-    "DEFAULT_AUTHENTICATION_CLASSES": (
-        "rest_framework_simplejwt.authentication.JWTAuthentication",
-    ),
+    "DEFAULT_AUTHENTICATION_CLASSES": ("core.utils.authentication.JWTAuthentication",),
     # IsActiveAuthenticated (not bare IsAuthenticated) so DEACTIVATED accounts whose JWT
     # is still valid are locked out of every endpoint by default.
     "DEFAULT_PERMISSION_CLASSES": ["core.utils.permissions.IsActiveAuthenticated"],
@@ -221,10 +222,34 @@ SIMPLE_JWT = {
     # jusqu'ici changer le mot de passe ou désactiver un compte ne révoquait rien.
     # Le front stocke déjà le `refresh` renvoyé (utils/api.ts), la rotation est donc
     # transparente pour lui.
+    "TOKEN_REFRESH_SERIALIZER": "core.serializers.auth.TokenRefreshSerializer",
     "ROTATE_REFRESH_TOKENS": True,
     "BLACKLIST_AFTER_ROTATION": True,
     "UPDATE_LAST_LOGIN": True,
 }
+
+# ProConnect (OpenID Connect), obligatoire pour les super-administrateurs : inactif, et
+# le mot de passe accepté pour tous, tant qu'une des variables manque. Les deux URLs
+# pointent sur le front et doivent être déclarées à l'identique chez ProConnect. Voir la
+# section ProConnect du README.
+PROCONNECT_ISSUER = os.environ.get("PROCONNECT_ISSUER", "")
+PROCONNECT_CLIENT_ID = os.environ.get("PROCONNECT_CLIENT_ID", "")
+PROCONNECT_CLIENT_SECRET = os.environ.get("PROCONNECT_CLIENT_SECRET", "")
+PROCONNECT_REDIRECT_URI = os.environ.get("PROCONNECT_REDIRECT_URI", "")
+PROCONNECT_POST_LOGOUT_REDIRECT_URI = os.environ.get(
+    "PROCONNECT_POST_LOGOUT_REDIRECT_URI", ""
+)
+# Les super-administrateurs, séparés par des virgules. Hors du dépôt, qui est public.
+PROCONNECT_SUPER_ADMIN_EMAILS = [
+    email.strip().lower()
+    for email in os.environ.get("PROCONNECT_SUPER_ADMIN_EMAILS", "").split(",")
+    if email.strip()
+]
+# La plateforme d'intégration laisse créer un compte avec n'importe quelle adresse : hors
+# développement elle est refusée, sauf choix explicite pour une base sans vrais comptes.
+PROCONNECT_ALLOW_INTEGRATION = strtobool(
+    os.environ.get("PROCONNECT_ALLOW_INTEGRATION", "false")
+)
 
 CORS_ALLOW_HEADERS = [
     "accept",

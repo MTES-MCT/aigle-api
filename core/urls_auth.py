@@ -2,7 +2,13 @@ from django.urls import path
 from djoser.views import UserViewSet
 from rest_framework_simplejwt.views import TokenRefreshView, TokenVerifyView
 
-from core.views.auth import CustomTokenObtainPairView, LogoutView
+from core.views.auth import (
+    CustomTokenObtainPairView,
+    LogoutView,
+    ProConnectAuthorizeView,
+    ProConnectLoginView,
+    ProConnectView,
+)
 
 # djoser.urls monte le UserViewSet entier avec les permissions de djoser, qui ignorent
 # user_role : POST /auth/users/ laissait n'importe quel compte authentifié créer un
@@ -14,6 +20,13 @@ urlpatterns = [
     path("jwt/refresh/", TokenRefreshView.as_view(), name="jwt-refresh"),
     path("jwt/verify/", TokenVerifyView.as_view(), name="jwt-verify"),
     path("jwt/logout/", LogoutView.as_view(), name="jwt-logout"),
+    path("proconnect/", ProConnectView.as_view(), name="proconnect"),
+    path(
+        "proconnect/authorize/",
+        ProConnectAuthorizeView.as_view(),
+        name="proconnect-authorize",
+    ),
+    path("proconnect/login/", ProConnectLoginView.as_view(), name="proconnect-login"),
     path(
         "users/reset_password/",
         UserViewSet.as_view({"post": "reset_password"}),

@@ -1,8 +1,18 @@
-from django.contrib.auth import authenticate
-from rest_framework import exceptions, status
-from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
+from django.contrib.auth import authenticate, get_user_model
+from rest_framework import exceptions, serializers, status
+from rest_framework_simplejwt.exceptions import AuthenticationFailed
+from rest_framework_simplejwt.serializers import (
+    TokenObtainPairSerializer,
+    TokenRefreshSerializer as SimpleJWTTokenRefreshSerializer,
+)
+from rest_framework_simplejwt.settings import api_settings
 
 from core.models.user import UserRole
+from core.services.proconnect import (
+    PROCONNECT_REQUIRED_MESSAGE,
+    is_proconnect_token,
+    requires_proconnect,
+)
 
 
 class LoginErrorCode:
@@ -45,3 +55,32 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
         validate_login_user(user)
 
         return super().validate(attrs)
+
+
+class TokenRefreshSerializer(SimpleJWTTokenRefreshSerializer):
+    """Une session de super-administrateur ouverte sans ProConnect ne se renouvelle pas."""
+
+    def validate(self, attrs):
+        refresh = self.token_class(attrs["refresh"])
+        user = (
+            get_user_model()
+            .objects.filter(
+                **{api_settings.USER_ID_FIELD: refresh.get(api_settings.USER_ID_CLAIM)}
+            )
+            .first()
+        )
+
+        if user and requires_proconnect(user) and not is_proconnect_token(refresh):
+            raise AuthenticationFailed(
+                PROCONNECT_REQUIRED_MESSAGE, "proconnect_required"
+            )
+
+        return super().validate(attrs)
+
+
+class ProConnectLoginInputSerializer(serializers.Serializer):
+    """Ce que ProConnect a renvoyé au front, et le `flow` reçu au départ."""
+
+    code = serializers.CharField(max_length=2048)
+    state = serializers.CharField(max_length=2048)
+    flow = serializers.CharField(max_length=2048)
