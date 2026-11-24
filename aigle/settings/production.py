@@ -81,7 +81,10 @@ elif DOMAIN:
     CORS_ALLOWED_ORIGINS = [f"https://{DOMAIN}"]
 
 # Production logging configuration
-BASE_HANDLERS = ["console", "scaleway_loki"]
+SCW_COCKPIT_LOGS_ENABLED = bool(os.environ.get("SCW_COCKPIT_URL")) and (
+    os.environ.get("SCW_COCKPIT_LOGS_ENABLED", "true").lower() != "false"
+)
+BASE_HANDLERS = ["console"] + (["scaleway_loki"] if SCW_COCKPIT_LOGS_ENABLED else [])
 
 LOGGING = {
     "version": 1,
@@ -111,7 +114,7 @@ LOGGING = {
             "formatter": "verbose",
         },
         "scaleway_loki": {
-            "class": "logging_loki.LokiHandler",
+            "class": "core.utils.loki.BackgroundLokiHandler",
             "url": os.environ.get("SCW_COCKPIT_URL"),
             "tags": {
                 "job": "django_api",
@@ -121,7 +124,6 @@ LOGGING = {
                 os.environ.get("SCW_SECRET_KEY"),
                 os.environ.get("SCW_COCKPIT_TOKEN_SECRET_KEY"),
             ),
-            "version": "1",
         },
         "mail_admins": {
             "level": "ERROR",
