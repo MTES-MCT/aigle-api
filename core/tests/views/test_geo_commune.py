@@ -1,14 +1,29 @@
+import datetime
 import uuid
+from unittest import mock
 
+from django.contrib.gis.geos import Polygon
 from django.urls import reverse
 from rest_framework import status
 
+from core.models.geo_custom_zone import GeoCustomZone, GeoCustomZoneStatus
+from core.models.tile_set import TileSetStatus
 from core.tests.base import BaseAPITestCase
+from core.tests.fixtures.detection_data import (
+    create_detection,
+    create_detection_object,
+    create_object_type,
+    create_tile_set,
+)
 from core.tests.fixtures.geo_data import (
     create_complete_geo_hierarchy,
     create_montpellier_mediterranee_epci,
 )
-from core.tests.fixtures.users import create_super_admin
+from core.tests.fixtures.users import (
+    create_admin,
+    create_regular_user,
+    create_super_admin,
+)
 
 
 class GeoCommuneViewSetTests(BaseAPITestCase):
@@ -207,3 +222,151 @@ class GeoCommuneViewSetTests(BaseAPITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual({r["code"] for r in response.data}, {"34172"})
+
+
+SIZE = 0.001
+
+
+def square(x):
+    return Polygon.from_bbox((x, 43.5, x + SIZE, 43.5 + SIZE))
+
+
+class GeoCommuneTypeChangeRatesTests(BaseAPITestCase):
+    def setUp(self):
+        super().setUp()
+        self.geo_data = create_complete_geo_hierarchy()
+        self.montpellier = self.geo_data["communes"]["montpellier"]
+        self.beziers = self.geo_data["communes"]["beziers"]
+        self.nimes = self.geo_data["communes"]["nimes"]
+        self.herault = self.geo_data["departments"]["herault"]
+
+        self.hard = create_object_type(
+            name="Construction en dur", prescription_duration_years=10
+        )
+        self.pool = create_object_type(name="Piscine", prescription_duration_years=10)
+        self.mobile_home = create_object_type(name="Mobil-home")
+
+        self.old = self._tile_set("2018", datetime.date(2018, 6, 1))
+        self.latest = self._tile_set("2024", datetime.date(2024, 6, 1))
+        # no detection ran on it yet
+        self._tile_set("2025", datetime.date(2025, 6, 1))
+        self.deactivated = self._tile_set(
+            "2026 deactivated",
+            datetime.date(2026, 6, 1),
+            tile_set_status=TileSetStatus.DEACTIVATED,
+        )
+
+        self.active_zone = GeoCustomZone.objects.create(
+            name="ZAE", geo_custom_zone_status=GeoCustomZoneStatus.ACTIVE
+        )
+        self.inactive_zone = GeoCustomZone.objects.create(
+            name="ZAE off", geo_custom_zone_status=GeoCustomZoneStatus.INACTIVE
+        )
+
+        self.url = reverse("GeoCommuneViewSet-type-change-rates")
+        self.authenticate_user(create_super_admin(email="rates@example.com"))
+
+    def _tile_set(self, name, date, **kwargs):
+        tile_set = create_tile_set(name=name, date=date, **kwargs)
+        tile_set.geo_zones.add(self.herault)
+        return tile_set
+
+    def _detection(self, object_type, x, tile_set=None, custom_zone=None):
+        detection_object = create_detection_object(
+            object_type=object_type, commune=self.montpellier
+        )
+        if custom_zone:
+            detection_object.geo_custom_zones.add(custom_zone)
+        return create_detection(
+            detection_object=detection_object,
+            tile_set=tile_set or self.latest,
+            geometry=square(x),
+        )
+
+    def _create_scenario(self):
+        # was a mobil-home in 2018 (80 % overlap): counted
+        self._detection(self.pool, 3.5, custom_zone=self.active_zone)
+        self._detection(self.mobile_home, 3.5002, tile_set=self.old)
+        # same type in 2018
+        self._detection(self.pool, 3.51, custom_zone=self.active_zone)
+        self._detection(self.pool, 3.51, tile_set=self.old)
+        # another type, but the same year
+        self._detection(self.hard, 3.52, custom_zone=self.active_zone)
+        self._detection(self.mobile_home, 3.52)
+        # another type in 2018, 20 % overlap: under the threshold
+        self._detection(self.hard, 3.53, custom_zone=self.active_zone)
+        self._detection(self.mobile_home, 3.5308, tile_set=self.old)
+        # not prescribable
+        self._detection(self.mobile_home, 3.54, custom_zone=self.active_zone)
+        self._detection(self.pool, 3.54, tile_set=self.old)
+        # outside any zone à enjeux, then in a deactivated one
+        self._detection(self.pool, 3.55)
+        self._detection(self.mobile_home, 3.55, tile_set=self.old)
+        self._detection(self.pool, 3.56, custom_zone=self.inactive_zone)
+        self._detection(self.mobile_home, 3.56, tile_set=self.old)
+        # on a deactivated tile set, newer than the latest year
+        self._detection(
+            self.pool, 3.57, tile_set=self.deactivated, custom_zone=self.active_zone
+        )
+        self._detection(self.mobile_home, 3.57, tile_set=self.old)
+
+    def _rates(self, **params):
+        response = self.client.get(self.url, params)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        return response.json()
+
+    def test_counts_per_commune(self):
+        self._create_scenario()
+
+        data = self._rates(q="34172,34032,30189")
+
+        self.assertEqual(data["communesCount"], 3)
+        communes = {commune["uuid"]: commune for commune in data["communes"]}
+        self.assertEqual(
+            communes[str(self.montpellier.uuid)],
+            {
+                "uuid": str(self.montpellier.uuid),
+                "year": 2024,
+                "detectionsCount": 4,
+                "typeChangingCount": 1,
+            },
+        )
+        # covered by the Hérault tile sets, without detection
+        self.assertEqual(communes[str(self.beziers.uuid)]["year"], 2024)
+        self.assertEqual(communes[str(self.beziers.uuid)]["detectionsCount"], 0)
+        # no tile set
+        self.assertIsNone(communes[str(self.nimes.uuid)]["year"])
+        self.assertEqual(communes[str(self.nimes.uuid)]["detectionsCount"], 0)
+
+    def test_follows_the_list_filters(self):
+        self._create_scenario()
+
+        data = self._rates(departmentsUuids=str(self.herault.uuid))
+
+        self.assertEqual(
+            {commune["uuid"] for commune in data["communes"]},
+            {str(self.montpellier.uuid), str(self.beziers.uuid)},
+        )
+
+    def test_no_rates_above_the_maximum(self):
+        with mock.patch("core.views.geo_commune.TYPE_CHANGE_RATES_MAX_COMMUNES", 1):
+            data = self._rates(q="34172,34032")
+
+        self.assertEqual(data["communesCount"], 2)
+        self.assertEqual(data["maxCommunes"], 1)
+        self.assertIsNone(data["communes"])
+
+    def test_admin_forbidden(self):
+        self.authenticate_user(create_admin(email="rates-admin@example.com"))
+        response = self.client.get(self.url, {"q": "34172"})
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_regular_user_forbidden(self):
+        self.authenticate_user(create_regular_user(email="rates-user@example.com"))
+        response = self.client.get(self.url, {"q": "34172"})
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_unauthenticated(self):
+        self.unauthenticate()
+        response = self.client.get(self.url, {"q": "34172"})
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)

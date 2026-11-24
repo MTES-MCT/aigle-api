@@ -2,6 +2,9 @@ from core.models.detection_data import DetectionControlStatus
 
 PERCENTAGE_SAME_DETECTION_THRESHOLD = 0.5
 
+# geo/commune/type-change-rates/ computes on request: above this, it answers no rate
+TYPE_CHANGE_RATES_MAX_COMMUNES = 100
+
 # Surfaced as-is by the frontend: keep the wording stable.
 DETECTION_EDIT_PERMISSION_DENIED_MESSAGE = (
     "Vous n'avez pas les droits suffisants sur ces détections"

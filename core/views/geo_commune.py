@@ -1,5 +1,11 @@
 from common.views.base import BaseViewSetMixin
 from django_filters import FilterSet, CharFilter
+from rest_framework.decorators import action
+from rest_framework.response import Response
+
+from core.constants.detection import TYPE_CHANGE_RATES_MAX_COMMUNES
+from core.services.detection_type_overlap import DetectionTypeOverlapService
+from core.utils.permissions import SuperAdminRolePermission
 
 from core.utils.filters import UuidInFilter
 from core.views.utils.collectivity_scope import scope_by_collectivity
@@ -70,3 +76,44 @@ class GeoCommuneViewSet(BaseViewSetMixin[GeoCommune]):
     def get_queryset(self):
         queryset = GeoCommune.objects.order_by("iso_code")
         return queryset
+
+    @action(
+        methods=["get"],
+        detail=False,
+        url_path="type-change-rates",
+        permission_classes=[SuperAdminRolePermission],
+    )
+    def type_change_rates(self, request):
+        """Per commune of the filtered list: prescribable detections of its latest year
+        in zones à enjeux whose type differs from an older year's at the same place.
+        `communes` is null above TYPE_CHANGE_RATES_MAX_COMMUNES."""
+        queryset = self.filter_queryset(self.get_queryset())
+        communes_count = queryset.count()
+        if communes_count > TYPE_CHANGE_RATES_MAX_COMMUNES:
+            return Response(
+                {
+                    "communes_count": communes_count,
+                    "max_communes": TYPE_CHANGE_RATES_MAX_COMMUNES,
+                    "communes": None,
+                }
+            )
+
+        communes = list(queryset.order_by().values_list("id", "uuid"))
+        counts = DetectionTypeOverlapService.compute_commune_type_changes(
+            [commune_id for commune_id, _ in communes]
+        )
+        return Response(
+            {
+                "communes_count": communes_count,
+                "max_communes": TYPE_CHANGE_RATES_MAX_COMMUNES,
+                "communes": [
+                    {
+                        "uuid": commune_uuid,
+                        "year": counts[commune_id].year,
+                        "detections_count": counts[commune_id].detections_count,
+                        "type_changing_count": counts[commune_id].type_changing_count,
+                    }
+                    for commune_id, commune_uuid in communes
+                ],
+            }
+        )
