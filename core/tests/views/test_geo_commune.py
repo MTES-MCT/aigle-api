@@ -121,6 +121,23 @@ class GeoCommuneViewSetTests(BaseAPITestCase):
         commune_names = [r["name"] for r in response.data]
         self.assertIn("Boulogne-Billancourt", commune_names)
 
+    def test_search_several_comma_separated_terms(self):
+        url = reverse("GeoCommuneViewSet-list")
+        response = self.client.get(url, {"q": "34172, 30189,beziers,"})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        # sorted by code
+        self.assertEqual(
+            [r["code"] for r in response.data], ["30189", "34032", "34172"]
+        )
+
+    def test_search_several_terms_on_departments(self):
+        url = reverse("GeoDepartmentViewSet-list")
+        response = self.client.get(url, {"q": "34,30"})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual([r["code"] for r in response.data], ["30", "34"])
+
     def test_codes_filter_returns_exact_matches(self):
         url = reverse("GeoCommuneViewSet-list")
         response = self.client.get(url, {"codes": "34172,34032"})

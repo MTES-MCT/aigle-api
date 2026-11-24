@@ -1,7 +1,5 @@
 from common.views.base import BaseViewSetMixin
 
-from django.db.models import Q
-
 from core.models.geo_epci import GeoEpci
 from core.models.geo_zone import GeoZoneType
 from core.serializers.geo_epci import GeoEpciDetailSerializer, GeoEpciSerializer
@@ -10,11 +8,7 @@ from django_filters import FilterSet, CharFilter
 from core.utils.filters import UuidInFilter
 from core.utils.permissions import AdminRolePermission
 from core.views.utils.collectivity_scope import scope_by_collectivity
-
-from django.db.models import Case, IntegerField, Value, When
-from django.db.models.functions import Length
-
-from core.utils.string import normalize
+from core.views.utils.collectivity_search import search_collectivities
 
 
 class GeoEpciFilter(FilterSet):
@@ -53,29 +47,8 @@ class GeoEpciFilter(FilterSet):
         return self._scope_by_collectivity(queryset).filter(siren_code__in=codes)
 
     def search(self, queryset, name, value):
-        value_normalized = normalize(value)
-
-        queryset = self._scope_by_collectivity(queryset)
-
-        queryset = queryset.annotate(
-            match_score=Case(
-                When(name_normalized__iexact=value_normalized, then=Value(5)),
-                When(siren_code__iexact=value_normalized, then=Value(4)),
-                When(name_normalized__istartswith=value_normalized, then=Value(3)),
-                When(name_normalized__icontains=value_normalized, then=Value(2)),
-                When(siren_code__icontains=value_normalized, then=Value(1)),
-                default=Value(0),
-                output_field=IntegerField(),
-            )
-        )
-
-        return (
-            queryset.filter(
-                Q(name_normalized__icontains=value_normalized)
-                | Q(siren_code__icontains=value_normalized)
-            )
-            .order_by("-match_score", Length("name"), "name", "id")
-            .distinct()
+        return search_collectivities(
+            self._scope_by_collectivity(queryset), value, "siren_code"
         )
 
 

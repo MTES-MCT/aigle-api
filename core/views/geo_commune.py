@@ -3,8 +3,7 @@ from django_filters import FilterSet, CharFilter
 
 from core.utils.filters import UuidInFilter
 from core.views.utils.collectivity_scope import scope_by_collectivity
-
-from django.db.models import Q
+from core.views.utils.collectivity_search import search_collectivities
 
 from core.models.geo_commune import GeoCommune
 from core.models.geo_zone import GeoZoneType
@@ -12,10 +11,6 @@ from core.serializers.geo_commune import (
     GeoCommuneDetailSerializer,
     GeoCommuneSerializer,
 )
-from django.db.models import Case, IntegerField, Value, When
-from django.db.models.functions import Length
-
-from core.utils.string import normalize
 
 
 class GeoCommuneFilter(FilterSet):
@@ -58,29 +53,8 @@ class GeoCommuneFilter(FilterSet):
         return self._scope_by_collectivity(queryset).filter(iso_code__in=codes)
 
     def search(self, queryset, name, value):
-        value_normalized = normalize(value)
-
-        queryset = self._scope_by_collectivity(queryset)
-
-        queryset = queryset.annotate(
-            match_score=Case(
-                When(name_normalized__iexact=value_normalized, then=Value(5)),
-                When(iso_code__iexact=value_normalized, then=Value(4)),
-                When(name_normalized__istartswith=value_normalized, then=Value(3)),
-                When(name_normalized__icontains=value_normalized, then=Value(2)),
-                When(iso_code__icontains=value_normalized, then=Value(1)),
-                default=Value(0),
-                output_field=IntegerField(),
-            )
-        )
-
-        return (
-            queryset.filter(
-                Q(name_normalized__icontains=value_normalized)
-                | Q(iso_code__icontains=value_normalized)
-            )
-            .order_by("-match_score", Length("name"), "name", "id")
-            .distinct()
+        return search_collectivities(
+            self._scope_by_collectivity(queryset), value, "iso_code"
         )
 
 
