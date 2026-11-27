@@ -1,15 +1,16 @@
 from rest_framework import serializers
 
 from core.constants.control_plan import (
-    DEFAULT_RANKING_CRITERIA,
     DEFAULT_SCORE_MIN,
+    DEFAULT_SORT,
     MAX_PARCELS_COUNT,
     SELECTABLE_VALIDATION_STATUSES,
-    ControlPlanRankingCriterion,
+    ControlPlanSort,
 )
 from core.models.control_plan import (
     ControlPlan,
     ControlPlanParcel,
+    ControlPlanParcelStatus,
     ControlPlanStatus,
     ControlPlanWave,
     ControlPlanWaveStatus,
@@ -28,7 +29,6 @@ class ControlPlanCriteriaSerializer(serializers.Serializer):
     # perimeter inside the group territory; both empty: the whole territory
     communes_uuids = serializers.ListField(child=serializers.UUIDField(), default=list)
     epcis_uuids = serializers.ListField(child=serializers.UUIDField(), default=list)
-    # by priority, for the OBJECT_TYPE_PRIORITY ranking
     object_types_uuids = serializers.ListField(
         child=serializers.UUIDField(), min_length=1
     )
@@ -48,17 +48,13 @@ class ControlPlanCriteriaSerializer(serializers.Serializer):
     exclude_authorized_parcels = serializers.BooleanField(default=True)
     exclude_official_report_parcels = serializers.BooleanField(default=True)
     min_objects_count = serializers.IntegerField(min_value=1, default=1)
-    # the active ranking criteria, by importance
-    ranking_criteria = serializers.ListField(
-        child=serializers.ChoiceField(choices=ControlPlanRankingCriterion.choices),
-        default=lambda: list(DEFAULT_RANKING_CRITERIA),
+    # the order of the proposal, which picks its first parcels
+    sort = serializers.ChoiceField(
+        choices=ControlPlanSort.choices, default=DEFAULT_SORT
     )
 
     def validate_validation_statuses(self, value):
         return _unique(value, "Un état de conformité est choisi deux fois")
-
-    def validate_ranking_criteria(self, value):
-        return _unique(value, "Un critère de classement est choisi deux fois")
 
     def validate_custom_zone_groups(self, value):
         _unique(
@@ -226,6 +222,8 @@ class ControlPlanParcelSerializer(serializers.ModelSerializer):
             "prescription_date",
             "follow_up_status",
             "status_changed_at",
+            "from_waiting_list",
+            "objects",
         ]
 
     wave_number = serializers.IntegerField(source="wave.number", default=None)
@@ -235,9 +233,14 @@ class ControlPlanParcelSerializer(serializers.ModelSerializer):
     zone_names = serializers.SerializerMethodField()
     object_types = serializers.SerializerMethodField()
     detection_object_uuids = serializers.SerializerMethodField()
-    # the nearest estimated prescription, set by the « Prescription proche » ranking
+    # the nearest estimated prescription, set by the « Bientôt prescrites » sort
     prescription_date = serializers.SerializerMethodField()
     follow_up_status = serializers.SerializerMethodField()
+    # proposed because a parcel ranked before it was excluded
+    from_waiting_list = serializers.SerializerMethodField()
+    # its objects to treat as they are now, on the draft's sections only (else empty):
+    # [{uuid, detection_uuid, object_type: {uuid, name, color}, validation_status, is_new, geometry}]
+    objects = serializers.SerializerMethodField()
 
     def get_commune(self, obj: ControlPlanParcel):
         if obj.commune is None:
@@ -264,6 +267,17 @@ class ControlPlanParcelSerializer(serializers.ModelSerializer):
         from core.services.control_plan import ControlPlanParcelService
 
         return ControlPlanParcelService.follow_up_status(obj)
+
+    def get_from_waiting_list(self, obj: ControlPlanParcel):
+        return (
+            obj.control_plan_parcel_status == ControlPlanParcelStatus.PROPOSED
+            and not obj.added_by_agent
+            and obj.wave is not None
+            and obj.rank > obj.wave.parcels_count
+        )
+
+    def get_objects(self, obj: ControlPlanParcel):
+        return self.context.get("live_objects", {}).get(obj.parcel_id, [])
 
 
 def out_of_plan_detection_objects(parcel):

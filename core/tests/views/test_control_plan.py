@@ -23,10 +23,6 @@ from core.models.detection_data import (
     DetectionValidationStatus,
 )
 from core.models.geo_custom_zone import GeoCustomZone, GeoCustomZoneStatus
-from core.models.object_type_category import (
-    ObjectTypeCategoryObjectType,
-    ObjectTypeCategoryObjectTypeStatus,
-)
 from core.models.tile_set import TileSetStatus, TileSetType
 from core.models.user import UserRole
 from core.models.user_action_log import UserActionLog
@@ -42,7 +38,6 @@ from core.tests.fixtures.control_plan import (
 )
 from core.services.control_plan import ControlPlanService
 from core.tests.fixtures.detection_data import (
-    create_object_type,
     create_object_type_with_category,
     create_tile_set,
 )
@@ -183,6 +178,16 @@ class ControlPlanLifecycleTests(ControlPlanTestCase):
         self.assertEqual(
             response.json()["name"], f"Plan de contrôle {timezone.localdate().year}"
         )
+
+    def test_the_plans_of_a_same_year_are_told_apart(self):
+        base = f"Plan de contrôle {timezone.localdate().year}"
+        names = []
+        for _ in range(3):
+            plan = self.create_plan(name=None)
+            names.append(plan["name"])
+            self.client.post(f"{PLAN_URL}{plan['uuid']}/close/")
+
+        self.assertEqual(names, [base, f"{base} (2)", f"{base} (3)"])
 
     def test_a_plan_has_no_period_to_edit(self):
         plan = self.create_plan()
@@ -484,15 +489,11 @@ class ControlPlanEligibilityTests(ControlPlanTestCase):
         plan = self.create_plan()
 
         response = self.create_wave(
-            plan["uuid"],
-            rankingCriteria=["OBJECTS_COUNT", "OBJECTS_COUNT"],
-            customZoneGroups=[],
+            plan["uuid"], sort="SMALL_PARCELS", customZoneGroups=[]
         )
 
         self.assertEqual(response.status_code, 400)
-        self.assertEqual(
-            set(response.json()["criteria"]), {"rankingCriteria", "customZoneGroups"}
-        )
+        self.assertEqual(set(response.json()["criteria"]), {"sort", "customZoneGroups"})
 
 
 class ControlPlanRankingTests(ControlPlanTestCase):
@@ -541,27 +542,21 @@ class ControlPlanRankingTests(ControlPlanTestCase):
         )
         self.assertEqual([row["rank"] for row in rows], [1, 2, 3])
 
-    def test_the_dropped_zone_priority_is_refused_but_ignored_once_stored(self):
+    def test_a_wave_stored_before_the_sort_is_ordered_by_objects(self):
         plan = self.create_plan()
-        response = self.create_wave(
-            plan["uuid"], rankingCriteria=["ZONE_PRIORITY", "OBJECTS_COUNT"]
-        )
-        self.assertEqual(response.status_code, 400)
-
         response = self.create_wave(plan["uuid"])
         self.assertEqual(response.status_code, 201, response.content)
         wave = ControlPlanWave.objects.get(uuid=response.json()["uuid"])
-        wave.criteria["ranking_criteria"] = ["ZONE_PRIORITY", "OBJECTS_COUNT"]
+        del wave.criteria["sort"]
+        wave.criteria["ranking_criteria"] = ["SMALL_PARCELS", "OBJECTS_COUNT"]
         wave.save()
 
-        response = self.client.post(f"{WAVE_URL}{wave.uuid}/validate/")
+        response = self.client.patch(
+            f"{WAVE_URL}{wave.uuid}/", {"parcelsCount": 10}, format="json"
+        )
         self.assertEqual(response.status_code, 200, response.content)
-
-    def test_objects_count_first(self):
-        rows = self._ranked(rankingCriteria=["OBJECTS_COUNT"])
-
         self.assertEqual(
-            self._order(rows),
+            self._order(self.section(plan["uuid"], "PROPOSED")),
             [
                 self.parcel_c.id_parcellaire,
                 self.parcel_b.id_parcellaire,
@@ -569,113 +564,79 @@ class ControlPlanRankingTests(ControlPlanTestCase):
             ],
         )
 
-    def test_new_objects_first(self):
-        rows = self._ranked(rankingCriteria=["NEW_OBJECTS_COUNT"])
-
-        self.assertEqual(self._order(rows)[0], self.parcel_b.id_parcellaire)
-        self.assertEqual(rows[0]["newObjectsCount"], 2)
-
-    def test_object_type_priority_first(self):
-        rows = self._ranked(
-            objectTypesUuids=[str(self.piscine.uuid), str(self.cabane.uuid)],
-            rankingCriteria=["OBJECT_TYPE_PRIORITY", "OBJECTS_COUNT"],
-        )
-
-        # b alone holds the first type; a and c tie on the second, the count decides
-        self.assertEqual(
-            self._order(rows),
-            [
-                self.parcel_b.id_parcellaire,
-                self.parcel_c.id_parcellaire,
-                self.parcel_a.id_parcellaire,
-            ],
-        )
-
-    def test_the_other_object_types_share_one_priority(self):
-        other_1 = create_object_type(name="Autre plan 1")
-        other_2 = create_object_type(name="Autre plan 2")
-        for object_type in (other_1, other_2):
-            ObjectTypeCategoryObjectType.objects.create(
-                object_type_category=self.category,
-                object_type=object_type,
-                object_type_category_object_type_status=ObjectTypeCategoryObjectTypeStatus.OTHER_CATEGORY,
-            )
-        parcel_d = self.make_parcel()
-        self.make_object(parcel_d, object_type=other_2)
-        parcel_e = self.make_parcel()
-        self.make_object(parcel_e, object_type=other_1)
-
-        rows = self._ranked(
-            objectTypesUuids=[
-                str(other_1.uuid),
-                str(self.cabane.uuid),
-                str(other_2.uuid),
-            ],
-            rankingCriteria=["OBJECT_TYPE_PRIORITY"],
-        )
-
-        self.assertEqual(
-            self._order(rows),
-            [
-                parcel_d.id_parcellaire,
-                parcel_e.id_parcellaire,
-                self.parcel_a.id_parcellaire,
-                self.parcel_b.id_parcellaire,
-                self.parcel_c.id_parcellaire,
-            ],
-        )
-
-    def test_small_parcels_first_by_size_class(self):
-        for parcel, contenance in (
-            (self.parcel_a, 20000),
-            (self.parcel_b, 3000),
-            (self.parcel_c, 4000),
-        ):
-            parcel.contenance = contenance
-            parcel.save()
-
-        rows = self._ranked(rankingCriteria=["SMALL_PARCELS", "OBJECTS_COUNT"])
-
-        # b and c share the 2 500 - 5 000 m² class: the count decides
-        self.assertEqual(
-            self._order(rows),
-            [
-                self.parcel_c.id_parcellaire,
-                self.parcel_b.id_parcellaire,
-                self.parcel_a.id_parcellaire,
-            ],
-        )
-        self.assertEqual([row["contenance"] for row in rows], [4000, 3000, 20000])
-
-    def test_the_new_criteria_are_off_by_default(self):
+    def test_the_sort_defaults_to_objects_count(self):
         plan = self.create_plan()
-        criteria = self.criteria()
-        del criteria["rankingCriteria"]
 
-        response = self.client.post(
-            WAVE_URL,
-            {"controlPlanUuid": plan["uuid"], "parcelsCount": 10, "criteria": criteria},
+        response = self.create_wave(plan["uuid"])
+
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(response.json()["criteria"]["sort"], "OBJECTS_COUNT")
+
+    def test_objects_count_first_the_most_recent_next(self):
+        # two objects like b, but seen since 2021: b, newer, goes first
+        parcel_d = self.make_parcel()
+        for _ in range(2):
+            self.make_object(
+                parcel_d,
+                detections=[{"tile_set": self.ts_2021}, {"tile_set": self.ts_2024}],
+            )
+
+        rows = self._ranked(sort="OBJECTS_COUNT")
+
+        self.assertEqual(
+            self._order(rows),
+            [
+                self.parcel_c.id_parcellaire,
+                self.parcel_b.id_parcellaire,
+                parcel_d.id_parcellaire,
+                self.parcel_a.id_parcellaire,
+            ],
+        )
+
+    def test_recent_detections_first_the_most_objects_next(self):
+        rows = self._ranked(sort="RECENT_DETECTION")
+
+        # b first seen in 2024; a and c in 2021, c with more objects
+        self.assertEqual(
+            self._order(rows),
+            [
+                self.parcel_b.id_parcellaire,
+                self.parcel_c.id_parcellaire,
+                self.parcel_a.id_parcellaire,
+            ],
+        )
+
+    def test_the_sort_picks_the_parcels_of_the_proposal(self):
+        plan = self.create_plan()
+        response = self.create_wave(plan["uuid"], parcels_count=1)
+        self.assertEqual(
+            self._order(self.section(plan["uuid"], "PROPOSED")),
+            [self.parcel_c.id_parcellaire],
+        )
+
+        response = self.client.patch(
+            f"{WAVE_URL}{response.json()['uuid']}/",
+            {"criteria": self.criteria(sort="RECENT_DETECTION")},
             format="json",
         )
 
-        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(
-            response.json()["criteria"]["rankingCriteria"],
-            ["OBJECTS_COUNT", "NEW_OBJECTS_COUNT"],
+            self._order(self.section(plan["uuid"], "PROPOSED")),
+            [self.parcel_b.id_parcellaire],
         )
 
-    def test_without_ranking_criteria_the_cadastral_order_decides(self):
-        rows = self._ranked(rankingCriteria=[])
+    def test_the_cadastral_order_breaks_the_last_ties(self):
+        twin = self.make_parcel()
+        self.make_object(
+            twin, detections=[{"tile_set": self.ts_2021}, {"tile_set": self.ts_2024}]
+        )
+
+        rows = self._ranked()
 
         self.assertEqual(
-            self._order(rows),
-            sorted(
-                [
-                    self.parcel_a.id_parcellaire,
-                    self.parcel_b.id_parcellaire,
-                    self.parcel_c.id_parcellaire,
-                ]
-            ),
+            self._order(rows)[-2:],
+            sorted([self.parcel_a.id_parcellaire, twin.id_parcellaire]),
         )
 
     def test_the_ranking_is_explained(self):
@@ -702,10 +663,16 @@ class ControlPlanRankingTests(ControlPlanTestCase):
         self.assertEqual(first["commune"]["name"], self.montpellier.name)
         self.assertIsNone(first["followUpStatus"])
         self.assertEqual(len(first["detectionObjectUuids"]), 1)
+        self.assertFalse(first["fromWaitingList"])
+        (live,) = first["objects"]
+        self.assertEqual(live["objectType"]["name"], self.cabane.name)
+        self.assertEqual(live["validationStatus"], DetectionValidationStatus.SUSPECT)
+        self.assertFalse(live["isNew"])
+        self.assertEqual(live["geometry"]["type"], "Point")
 
 
 class ControlPlanPrescriptionTests(ControlPlanTestCase):
-    """« Prescription proche »: built when first seen, at the latest, if an older
+    """« Bientôt prescrites »: built when first seen, at the latest, if an older
     millésime saw the place without the object."""
 
     def setUp(self):
@@ -738,7 +705,7 @@ class ControlPlanPrescriptionTests(ControlPlanTestCase):
                     {"tile_set": self.ts_2024},
                 ],
             )
-        # appeared in 2024: prescribed beyond the window
+        # appeared in 2024: prescribed three years after parcel_soon
         self.parcel_recent = self.make_parcel()
         self.make_object(self.parcel_recent)
         # no prescription for this type
@@ -758,31 +725,43 @@ class ControlPlanPrescriptionTests(ControlPlanTestCase):
         }, [row["idParcellaire"] for row in self.section(plan["uuid"], "PROPOSED")]
 
     def test_the_nearest_prescription_first(self):
-        rows, order = self._ranked(
-            rankingCriteria=["PRESCRIPTION_SOON", "OBJECTS_COUNT"]
-        )
+        rows, order = self._ranked(sort="PRESCRIPTION_SOON")
 
+        # the undated ones last, the one with more objects first
         self.assertEqual(
-            order[:2],
-            [self.parcel_soon.id_parcellaire, self.parcel_old.id_parcellaire],
+            order,
+            [
+                self.parcel_soon.id_parcellaire,
+                self.parcel_recent.id_parcellaire,
+                self.parcel_old.id_parcellaire,
+                self.parcel_pool.id_parcellaire,
+            ],
         )
         self.assertEqual(
             {parcel_id: row["prescriptionDate"] for parcel_id, row in rows.items()},
             {
                 self.parcel_soon.id_parcellaire: f"{self.year + 1}-06-01",
                 self.parcel_old.id_parcellaire: None,
-                self.parcel_recent.id_parcellaire: None,
+                self.parcel_recent.id_parcellaire: f"{self.year + 4}-06-01",
                 self.parcel_pool.id_parcellaire: None,
             },
         )
 
-    def test_not_estimated_without_the_criterion(self):
-        rows, _ = self._ranked(rankingCriteria=["OBJECTS_COUNT"])
+    def test_a_past_prescription_is_not_soon(self):
+        self.cabane.prescription_duration_years = 1
+        self.cabane.save()
+
+        rows, _ = self._ranked(sort="PRESCRIPTION_SOON")
+
+        self.assertIsNone(rows[self.parcel_soon.id_parcellaire]["prescriptionDate"])
+
+    def test_not_estimated_without_the_sort(self):
+        rows, _ = self._ranked(sort="OBJECTS_COUNT")
 
         self.assertIsNone(rows[self.parcel_soon.id_parcellaire]["prescriptionDate"])
 
     def test_the_validation_keeps_the_estimate(self):
-        plan, _ = self.plan_and_validate(rankingCriteria=["PRESCRIPTION_SOON"])
+        plan, _ = self.plan_and_validate(sort="PRESCRIPTION_SOON")
 
         rows = {
             row["idParcellaire"]: row for row in self.section(plan["uuid"], "PLANNED")
@@ -827,25 +806,45 @@ class ControlPlanSuccessivePlansTests(ControlPlanTestCase):
             ),
         )
 
-    def test_a_validation_skips_the_parcel_another_group_planned_meanwhile(self):
-        cabins_plan = self.create_plan(name="Cabanes")
-        cabins_wave = self.create_wave(
-            cabins_plan["uuid"], objectTypesUuids=[str(self.cabane.uuid)]
-        ).json()
+    def test_an_object_another_group_planned_joins_the_plan_as_it_is(self):
         other_plan = self.create_plan(
             name="Cabanes de la commune", user_group=self.create_other_group()
         )
         other_wave = self.create_wave(
             other_plan["uuid"], objectTypesUuids=[str(self.cabane.uuid)]
         ).json()
-
-        response = self.client.post(f"{WAVE_URL}{cabins_wave['uuid']}/validate/")
-        self.assertEqual(response.status_code, 200, response.content)
         response = self.client.post(f"{WAVE_URL}{other_wave['uuid']}/validate/")
+        self.assertEqual(response.status_code, 200, response.content)
 
-        self.assertEqual(response.status_code, 409, response.content)
+        # « À contrôler » by the other group: proposed all the same
+        plan, result = self.plan_and_validate(
+            name="Cabanes", objectTypesUuids=[str(self.cabane.uuid)]
+        )
+        self.assertEqual(result["plannedParcelsCount"], 1)
+        plan_object = ControlPlanParcelObject.objects.get(
+            control_plan_parcel__control_plan__uuid=plan["uuid"]
+        )
+        self.assertEqual(
+            plan_object.previous_control_status, DetectionControlStatus.TO_CONTROL
+        )
+
+        # removed from this plan, it stays the other group's
+        (row,) = self.section(plan["uuid"], "PLANNED")
+        response = self.client.post(f"{PARCEL_URL}{row['uuid']}/remove/")
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(
+            DetectionData.objects.get(
+                detection__detection_object=plan_object.detection_object
+            ).detection_control_status,
+            DetectionControlStatus.TO_CONTROL,
+        )
 
     def test_the_other_parcels_to_control_say_where_they_come_from(self):
+        # left « À contrôler » by the group's previous plan
+        closed_plan, _ = self.plan_and_validate(
+            name="Plan 2025", objectTypesUuids=[str(self.cabane.uuid)]
+        )
+        self.client.post(f"{PLAN_URL}{closed_plan['uuid']}/close/")
         # planned by another group's plan
         other_group_parcel = self.make_parcel()
         other_object, (other_detection,) = self.make_object(other_group_parcel)
@@ -876,11 +875,6 @@ class ControlPlanSuccessivePlansTests(ControlPlanTestCase):
         self.make_object(
             by_hand_parcel, detections=[{"control": DetectionControlStatus.TO_CONTROL}]
         )
-        # left « À contrôler » by the group's previous plan
-        closed_plan, _ = self.plan_and_validate(
-            name="Plan 2025", objectTypesUuids=[str(self.cabane.uuid)]
-        )
-        self.client.post(f"{PLAN_URL}{closed_plan['uuid']}/close/")
 
         plan = self.create_plan(name="Plan 2026")
         response = self.client.get(f"{PLAN_URL}{plan['uuid']}/out-of-plan/")
@@ -944,14 +938,20 @@ class ControlPlanSuccessivePlansTests(ControlPlanTestCase):
 class ControlPlanAdjustmentTests(ControlPlanTestCase):
     def setUp(self):
         super().setUp()
+        # by objects count: 0, 1, 2; by recency: 2 (new in 2024), 0, 1
         self.parcels = [self.make_parcel() for _ in range(3)]
         for count, parcel in enumerate(self.parcels):
             for _ in range(3 - count):
-                self.make_object(parcel)
+                self.make_object(
+                    parcel,
+                    detections=(
+                        [{"tile_set": self.ts_2024}]
+                        if count == 2
+                        else [{"tile_set": self.ts_2021}, {"tile_set": self.ts_2024}]
+                    ),
+                )
         self.plan = self.create_plan()
-        response = self.create_wave(
-            self.plan["uuid"], parcels_count=1, rankingCriteria=["OBJECTS_COUNT"]
-        )
+        response = self.create_wave(self.plan["uuid"], parcels_count=1)
         self.assertEqual(response.status_code, 201, response.content)
         self.wave = response.json()
 
@@ -998,13 +998,65 @@ class ControlPlanAdjustmentTests(ControlPlanTestCase):
             [self.parcels[0].id_parcellaire],
         )
 
+    def test_the_validated_parcels_are_ranked_without_the_holes_of_the_exclusions(self):
+        first = self.section(self.plan["uuid"], "PROPOSED")[0]
+        self.client.post(f"{PARCEL_URL}{first['uuid']}/exclude/")
+        self.client.patch(
+            f"{WAVE_URL}{self.wave['uuid']}/", {"parcelsCount": 2}, format="json"
+        )
+
+        response = self.client.post(f"{WAVE_URL}{self.wave['uuid']}/validate/")
+        self.assertEqual(response.status_code, 200, response.content)
+
+        planned = self.section(self.plan["uuid"], "PLANNED")
+        self.assertEqual(
+            [(row["idParcellaire"], row["rank"]) for row in planned],
+            [
+                (self.parcels[1].id_parcellaire, 1),
+                (self.parcels[2].id_parcellaire, 2),
+            ],
+        )
+
+    def test_excluding_tells_the_parcel_that_takes_its_place(self):
+        first = self.section(self.plan["uuid"], "PROPOSED")[0]
+
+        response = self.client.post(f"{PARCEL_URL}{first['uuid']}/exclude/")
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(
+            response.json()["replacement"]["idParcellaire"],
+            self.parcels[1].id_parcellaire,
+        )
+        (proposed,) = self.section(self.plan["uuid"], "PROPOSED")
+        self.assertTrue(proposed["fromWaitingList"])
+
+        # a waiting parcel leaves no place to take
+        waiting = self.section(self.plan["uuid"], "WAITING")[0]
+        response = self.client.post(f"{PARCEL_URL}{waiting['uuid']}/exclude/")
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertIsNone(response.json()["replacement"])
+
+    def test_the_objects_shown_are_those_left_to_treat(self):
+        (proposed,) = self.section(self.plan["uuid"], "PROPOSED")
+        self.assertEqual(len(proposed["objects"]), 3)
+
+        # found legal since the proposal was computed
+        DetectionData.objects.filter(
+            detection__detection_object__uuid=proposed["objects"][0]["uuid"]
+        ).update(detection_validation_status=DetectionValidationStatus.LEGITIMATE)
+
+        (proposed,) = self.section(self.plan["uuid"], "PROPOSED")
+        self.assertEqual(len(proposed["objects"]), 2)
+        # what the ranking saw stays
+        self.assertEqual(proposed["objectsCount"], 3)
+
     def test_a_recomputation_keeps_the_exclusions(self):
         first = self.section(self.plan["uuid"], "PROPOSED")[0]
         self.client.post(f"{PARCEL_URL}{first['uuid']}/exclude/")
 
         response = self.client.patch(
             f"{WAVE_URL}{self.wave['uuid']}/",
-            {"parcelsCount": 5, "criteria": self.criteria(rankingCriteria=[])},
+            {"parcelsCount": 5, "criteria": self.criteria(sort="RECENT_DETECTION")},
             format="json",
         )
 
@@ -1021,21 +1073,21 @@ class ControlPlanAdjustmentTests(ControlPlanTestCase):
         self.client.post(f"{PARCEL_URL}{first['uuid']}/exclude/")
         response = self.client.patch(
             f"{WAVE_URL}{self.wave['uuid']}/",
-            {"parcelsCount": 1, "criteria": self.criteria(rankingCriteria=[])},
+            {"parcelsCount": 1, "criteria": self.criteria(sort="RECENT_DETECTION")},
             format="json",
         )
         self.assertEqual(response.status_code, 200, response.content)
 
         self.client.post(f"{PARCEL_URL}{first['uuid']}/restore/")
 
-        # the cadastral order now: the restored parcel first, no rank shared
+        # by recency now: the restored parcel second, no rank shared
         self.assertEqual(
             self.proposed_parcel_ids(self.plan["uuid"]),
-            [self.parcels[0].id_parcellaire],
+            [self.parcels[2].id_parcellaire],
         )
         self.assertEqual(
             self.proposed_parcel_ids(self.plan["uuid"], "WAITING"),
-            [self.parcels[1].id_parcellaire, self.parcels[2].id_parcellaire],
+            [self.parcels[0].id_parcellaire, self.parcels[1].id_parcellaire],
         )
         ranks = list(
             ControlPlanParcel.objects.filter(
@@ -1048,7 +1100,7 @@ class ControlPlanAdjustmentTests(ControlPlanTestCase):
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(
             self.proposed_parcel_ids(self.plan["uuid"], "PLANNED"),
-            [self.parcels[0].id_parcellaire],
+            [self.parcels[2].id_parcellaire],
         )
 
     def test_one_draft_at_a_time(self):
@@ -1170,7 +1222,7 @@ class ControlPlanAdjustmentTests(ControlPlanTestCase):
             f"{WAVE_URL}{self.wave['uuid']}/",
             {
                 "parcelsCount": 1,
-                "criteria": self.criteria(rankingCriteria=["OBJECTS_COUNT"]),
+                "criteria": self.criteria(),
             },
             format="json",
         )
@@ -1247,39 +1299,31 @@ class ControlPlanEligibleCountTests(ControlPlanTestCase):
         self.assertEqual(response.json()["eligibleParcelsCount"], 4)
 
     def test_planned_and_excluded_parcels_are_not_counted(self):
-        first = self.create_wave(
-            self.plan["uuid"], parcels_count=1, rankingCriteria=["OBJECTS_COUNT"]
-        ).json()
+        first = self.create_wave(self.plan["uuid"], parcels_count=1).json()
         self.client.post(f"{WAVE_URL}{first['uuid']}/validate/")
         # still eligible on its own, but its parcel is in the plan
         self.make_object(self.parcels[0])
-        second = self.create_wave(
-            self.plan["uuid"], parcels_count=1, rankingCriteria=["OBJECTS_COUNT"]
-        ).json()
+        second = self.create_wave(self.plan["uuid"], parcels_count=1).json()
         proposed = self.section(self.plan["uuid"], "PROPOSED")[0]
         self.assertEqual(proposed["idParcellaire"], self.parcels[1].id_parcellaire)
         self.client.post(f"{PARCEL_URL}{proposed['uuid']}/exclude/")
 
-        response = self.count(rankingCriteria=["OBJECTS_COUNT"])
+        response = self.count()
 
         self.assertEqual(
             response.json(), {"eligibleParcelsCount": 2, "eligibleObjectsCount": 2}
         )
         recomputed = self.client.patch(
             f"{WAVE_URL}{second['uuid']}/",
-            {"criteria": self.criteria(rankingCriteria=["OBJECTS_COUNT"])},
+            {"criteria": self.criteria()},
             format="json",
         )
         self.assertEqual(recomputed.json()["eligibleParcelsCount"], 2)
 
     def test_invalid_criteria_are_refused(self):
-        response = self.count(
-            rankingCriteria=["OBJECTS_COUNT", "OBJECTS_COUNT"], customZoneGroups=[]
-        )
+        response = self.count(sort="SMALL_PARCELS", customZoneGroups=[])
         self.assertEqual(response.status_code, 400)
-        self.assertEqual(
-            set(response.json()["criteria"]), {"rankingCriteria", "customZoneGroups"}
-        )
+        self.assertEqual(set(response.json()["criteria"]), {"sort", "customZoneGroups"})
 
         response = self.count(communesUuids=[str(self.nimes.uuid)])
         self.assertEqual(response.status_code, 400)
@@ -1358,16 +1402,18 @@ class ControlPlanValidationTests(ControlPlanTestCase):
             ],
         )
         waiting = self.make_parcel()
-        self.make_object(waiting, zones=("b",))
+        self.make_object(
+            waiting,
+            zones=("b",),
+            detections=[{"tile_set": self.ts_2021}, {"tile_set": self.ts_2024}],
+        )
         before = current.detection_data.updated_at
 
         with mock.patch(
             "core.services.control_plan.invalidate_count_caches"
         ) as invalidate, self.captureOnCommitCallbacks(execute=True):
-            # same counts: the cadastral order puts `parcel` first
-            plan, result = self.plan_and_validate(
-                parcels_count=1, rankingCriteria=["OBJECTS_COUNT"]
-            )
+            # same counts, both seen since 2021: the cadastral order puts `parcel` first
+            plan, result = self.plan_and_validate(parcels_count=1)
 
         self.assertEqual(
             result,

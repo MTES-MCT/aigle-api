@@ -324,7 +324,20 @@ class ControlPlanParcelViewSet(ControlPlanViewSetMixin):
             control_plan, section, follow_up_status=follow_up_status
         )
         page = self.paginate_queryset(queryset)
-        return self.get_paginated_response(self.get_serializer(page, many=True).data)
+        context = self.get_serializer_context()
+        if section in (
+            ControlPlanParcelSection.PROPOSED,
+            ControlPlanParcelSection.WAITING,
+        ):
+            context["live_objects"] = ControlPlanParcelService.live_objects(
+                control_plan,
+                page,
+                user=request.user,
+                request_scoped_user_group=self.scoped_user_group,
+            )
+        return self.get_paginated_response(
+            ControlPlanParcelSerializer(page, many=True, context=context).data
+        )
 
     def _get_editable_parcel(self) -> ControlPlanParcel:
         plan_parcel = self.get_object()
@@ -333,10 +346,18 @@ class ControlPlanParcelViewSet(ControlPlanViewSetMixin):
 
     @action(methods=["post"], detail=True)
     def exclude(self, request, uuid=None):
-        plan_parcel = ControlPlanParcelService.exclude(
+        plan_parcel, replacement = ControlPlanParcelService.exclude(
             self._get_editable_parcel(), user=request.user
         )
-        return Response(self.get_serializer(plan_parcel).data)
+        return Response(
+            {
+                **self.get_serializer(plan_parcel).data,
+                # the waiting parcel that took its place, for the agent to be told
+                "replacement": (
+                    self.get_serializer(replacement).data if replacement else None
+                ),
+            }
+        )
 
     @action(methods=["post"], detail=True)
     def include(self, request, uuid=None):

@@ -4,7 +4,7 @@ from common.constants.models import DEFAULT_MAX_LENGTH
 from common.models.deletable import DeletableModelMixin
 from common.models.timestamped import TimestampedModelMixin
 from common.models.uuid import UuidModelMixin
-from core.models.detection_data import DetectionValidationStatus
+from core.models.detection_data import DetectionControlStatus, DetectionValidationStatus
 from core.models.detection_object import DetectionObject
 from core.models.geo_commune import GeoCommune
 from core.models.parcel import Parcel
@@ -179,6 +179,12 @@ class ControlPlanParcelObject(models.Model):
     )
     previous_validation_status = models.CharField(
         max_length=DEFAULT_MAX_LENGTH, choices=DetectionValidationStatus.choices
+    )
+    # « À contrôler » already (by hand, another plan) or not controlled yet
+    previous_control_status = models.CharField(
+        max_length=DEFAULT_MAX_LENGTH,
+        choices=DetectionControlStatus.choices,
+        default=DetectionControlStatus.NOT_CONTROLLED,
     )
 
     class Meta:

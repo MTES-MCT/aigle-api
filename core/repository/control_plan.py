@@ -20,6 +20,7 @@ from core.constants.control_plan import (
     CURRENT_DETECTION_TILE_SET_TYPES,
     EXCLUDED_TILE_SET_STATUSES,
     OFFICIAL_REPORT_CONTROL_STATUSES,
+    PLANNABLE_CONTROL_STATUSES,
 )
 from core.models.control_plan import (
     ControlPlan,
@@ -58,8 +59,6 @@ class EligibilityCriteria:
     # perimeter inside the territory; None for the whole territory
     commune_ids: Optional[List[int]]
     object_type_uuids: List[str]
-    # ObjectType id → priority (0 first); the « Autres » types share one
-    object_type_ranks: Dict[int, int]
     score_min: float
     validation_statuses: List[str]
     include_prescribed: bool
@@ -68,7 +67,8 @@ class EligibilityCriteria:
     exclude_authorized_parcels: bool
     exclude_official_report_parcels: bool
     min_objects_count: int
-    ranking_criteria: List[str]
+    # a ControlPlanSort
+    sort: str
 
     @property
     def zone_ids(self) -> List[int]:
@@ -242,7 +242,7 @@ def eligible_detections(
         ),
         detection_object__object_type__uuid__in=criteria.object_type_uuids,
         detection_data__detection_validation_status__in=criteria.validation_statuses,
-        detection_data__detection_control_status=DetectionControlStatus.NOT_CONTROLLED,
+        detection_data__detection_control_status__in=PLANNABLE_CONTROL_STATUSES,
     )
     queryset = score_at_least(queryset, criteria.score_min)
     queryset = in_zones(queryset, criteria.zone_ids)

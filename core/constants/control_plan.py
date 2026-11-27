@@ -48,28 +48,29 @@ MIN_WAITING_LIST_SIZE = 500
 PROPOSAL_STATEMENT_TIMEOUT_MS = 20000
 
 
-class ControlPlanRankingCriterion(models.TextChoices):
+class ControlPlanSort(models.TextChoices):
+    """The order the agent picks at the second step: it also decides which parcels make
+    the plan (its first ones, as many as asked)."""
+
+    # the most objects to treat first, the most recently seen next
     OBJECTS_COUNT = "OBJECTS_COUNT", "OBJECTS_COUNT"
-    NEW_OBJECTS_COUNT = "NEW_OBJECTS_COUNT", "NEW_OBJECTS_COUNT"
-    OBJECT_TYPE_PRIORITY = "OBJECT_TYPE_PRIORITY", "OBJECT_TYPE_PRIORITY"
-    SMALL_PARCELS = "SMALL_PARCELS", "SMALL_PARCELS"
+    # the most recently seen object first (first millésime it shows on), the most objects next
+    RECENT_DETECTION = "RECENT_DETECTION", "RECENT_DETECTION"
+    # the nearest estimated prescription first, the most objects next
     PRESCRIPTION_SOON = "PRESCRIPTION_SOON", "PRESCRIPTION_SOON"
 
 
-DEFAULT_RANKING_CRITERIA = [
-    ControlPlanRankingCriterion.OBJECTS_COUNT,
-    ControlPlanRankingCriterion.NEW_OBJECTS_COUNT,
+DEFAULT_SORT = ControlPlanSort.OBJECTS_COUNT
+
+# « Bientôt prescrites »: an object's construction is dated from the first millésime it
+# shows on (the latest it can have been built: its prescription may come earlier), and only
+# when an older millésime saw the place without it. A date already past is not « soon ».
+
+# An object enters a plan while not controlled yet, or set « À contrôler » outside it.
+PLANNABLE_CONTROL_STATUSES = [
+    DetectionControlStatus.NOT_CONTROLLED,
+    DetectionControlStatus.TO_CONTROL,
 ]
-
-# « Petites parcelles » ranks by size class (m², upper bounds), not by the exact area: two
-# parcels rarely share one, so an exact area would leave nothing for the next criteria.
-PARCEL_AREA_CLASSES = [1000, 2500, 5000, 10000]
-
-# « Prescription proche »: an object's construction is dated from the first millésime it
-# shows on (the latest it can have been built: its prescription may come earlier), and
-# only when an older millésime saw the place without it. Ranked first: those whose
-# prescription falls within this many years from today.
-PRESCRIPTION_SOON_YEARS = 2
 
 
 class ControlPlanFollowUpStatus(models.TextChoices):

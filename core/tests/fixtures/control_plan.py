@@ -158,7 +158,6 @@ class ControlPlanTestCase(BaseAPITestCase):
         return {
             "objectTypesUuids": [str(self.cabane.uuid), str(self.piscine.uuid)],
             "customZoneGroups": [[str(self.zone_a.uuid)], [str(self.zone_b.uuid)]],
-            "rankingCriteria": ["OBJECTS_COUNT", "NEW_OBJECTS_COUNT"],
             **overrides,
         }
 
@@ -166,7 +165,10 @@ class ControlPlanTestCase(BaseAPITestCase):
         self.authenticate_user(user or self.writer)
         response = self.client.post(
             PLAN_URL,
-            {"userGroupUuid": str((user_group or self.group).uuid), "name": name},
+            {
+                "userGroupUuid": str((user_group or self.group).uuid),
+                **({"name": name} if name else {}),
+            },
             format="json",
         )
         self.assertEqual(response.status_code, 201, response.content)

@@ -3,7 +3,6 @@ proposal → adjustments → validation that sets the objects « À contrôler �
 up as the controls go on."""
 
 import json
-import bisect
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -22,13 +21,13 @@ from simple_history.utils import bulk_update_with_history
 from core.constants.control_plan import (
     CONTROL_PLAN_HISTORY_CHANGE_REASON,
     DEFAULT_SCORE_MIN,
+    DEFAULT_SORT,
     MIN_WAITING_LIST_SIZE,
-    PARCEL_AREA_CLASSES,
-    PRESCRIPTION_SOON_YEARS,
+    PLANNABLE_CONTROL_STATUSES,
     PROPOSAL_STATEMENT_TIMEOUT_MS,
     ControlPlanFollowUpStatus,
     ControlPlanParcelSection,
-    ControlPlanRankingCriterion,
+    ControlPlanSort,
 )
 from core.models.control_plan import (
     ControlPlan,
@@ -204,30 +203,6 @@ def _resolve_zone_groups(
     return [[zone_ids[uuid] for uuid in group if uuid in zone_ids] for group in groups]
 
 
-def _object_type_ranks(
-    object_type_uuids: List[str],
-    allowed: Dict[str, Tuple[int, ObjectTypeCategoryObjectTypeStatus]],
-) -> Dict[int, int]:
-    """The criteria list the types by priority; the form shows the « Autres » ones as a
-    single type, so they all take the rank of the first of them."""
-    ranks = {}
-    next_rank = 0
-    other_rank = None
-    for uuid in object_type_uuids:
-        object_type_id, object_type_status = allowed[uuid]
-        if object_type_id in ranks:
-            continue
-        if object_type_status == ObjectTypeCategoryObjectTypeStatus.OTHER_CATEGORY:
-            if other_rank is None:
-                other_rank = next_rank
-                next_rank += 1
-            ranks[object_type_id] = other_rank
-        else:
-            ranks[object_type_id] = next_rank
-            next_rank += 1
-    return ranks
-
-
 def resolve_criteria(
     criteria: dict,
     user: User,
@@ -241,15 +216,14 @@ def resolve_criteria(
     zone_groups = _resolve_zone_groups(criteria, user_group, errors)
 
     allowed = {
-        str(object_type.uuid): (object_type.id, object_type_status)
-        for object_type, object_type_status in plan_object_types(
+        str(object_type.uuid)
+        for object_type, _ in plan_object_types(
             user, request_scoped_user_group, user_group
         )
     }
     object_type_uuids = [
         str(uuid) for uuid in criteria["object_types_uuids"] if str(uuid) in allowed
     ]
-    object_type_ranks = _object_type_ranks(object_type_uuids, allowed)
     if not object_type_uuids:
         errors["object_types_uuids"] = [
             "Aucun des types d'objets choisis n'est ouvert au groupe"
@@ -266,7 +240,6 @@ def resolve_criteria(
     return EligibilityCriteria(
         commune_ids=commune_ids,
         object_type_uuids=object_type_uuids,
-        object_type_ranks=object_type_ranks,
         score_min=criteria["score_min"],
         validation_statuses=validation_statuses,
         include_prescribed=criteria["include_prescribed"],
@@ -274,12 +247,12 @@ def resolve_criteria(
         exclude_authorized_parcels=criteria["exclude_authorized_parcels"],
         exclude_official_report_parcels=criteria["exclude_official_report_parcels"],
         min_objects_count=criteria["min_objects_count"],
-        # a wave stored before a criterion was dropped may still name it
-        ranking_criteria=[
-            criterion
-            for criterion in criteria["ranking_criteria"]
-            if criterion in ControlPlanRankingCriterion.values
-        ],
+        # a wave stored before the single sort has none
+        sort=(
+            criteria["sort"]
+            if criteria.get("sort") in ControlPlanSort.values
+            else DEFAULT_SORT
+        ),
     )
 
 
@@ -293,7 +266,9 @@ class _CandidateObject:
     detection_data_id: int
     validation_status: str
     is_new: bool
-    # within PRESCRIPTION_SOON_YEARS from today, only computed for that ranking criterion
+    # the date of the first millésime the object shows on
+    first_seen: Optional[date] = None
+    # from today on, only computed for the PRESCRIPTION_SOON sort
     prescription_date: Optional[date] = None
 
 
@@ -302,6 +277,12 @@ class _ParcelCandidate:
     parcel_id: int
     objects: Dict[int, _CandidateObject] = field(default_factory=dict)
     zone_groups: Set[int] = field(default_factory=set)
+
+    @property
+    def last_seen_object_date(self) -> Optional[date]:
+        """When its most recently seen object first showed."""
+        dates = [obj.first_seen for obj in self.objects.values() if obj.first_seen]
+        return max(dates) if dates else None
 
     @property
     def prescription_date(self) -> Optional[date]:
@@ -342,10 +323,10 @@ def _collect_candidates(
         parcel_ids=parcel_ids,
         ranked_draft_id=ranked_draft_id,
     )
-    with_prescription = (
-        ControlPlanRankingCriterion.PRESCRIPTION_SOON in criteria.ranking_criteria
+    with_prescription = criteria.sort == ControlPlanSort.PRESCRIPTION_SOON
+    detections = detections.annotate(
+        is_new=is_new_object(), first_seen=first_seen_date()
     )
-    detections = detections.annotate(is_new=is_new_object())
     fields = [
         "detection_object__parcel_id",
         "detection_object_id",
@@ -354,13 +335,12 @@ def _collect_candidates(
         "detection_data_id",
         "detection_data__detection_validation_status",
         "is_new",
+        "first_seen",
     ]
     if with_prescription:
-        detections = detections.annotate(first_seen=first_seen_date())
         fields += [
             "detection_object__parcel__commune_id",
             "detection_object__object_type__prescription_duration_years",
-            "first_seen",
         ]
 
     candidates: Dict[int, _ParcelCandidate] = {}
@@ -375,19 +355,21 @@ def _collect_candidates(
             detection_data_id,
             validation_status,
             is_new,
-        ) = row[:7]
+            first_seen,
+        ) = row[:8]
         obj = _CandidateObject(
             uuid=str(object_uuid),
             object_type_id=object_type_id,
             detection_data_id=detection_data_id,
             validation_status=validation_status,
             is_new=is_new,
+            first_seen=first_seen,
         )
         candidates.setdefault(parcel_id, _ParcelCandidate(parcel_id)).objects[
             object_id
         ] = obj
         if with_prescription:
-            commune_id, duration_years, first_seen = row[7:]
+            commune_id, duration_years = row[8:]
             if duration_years and first_seen and commune_id:
                 prescriptible.append((obj, commune_id, first_seen, duration_years))
 
@@ -433,9 +415,8 @@ def _collect_candidates(
 def _set_prescription_dates(prescriptible) -> None:
     """Built when first seen, at the latest: the prescription is estimated from there,
     for the objects whose appearance was seen (an older millésime showed the place
-    without them). Kept when it falls within PRESCRIPTION_SOON_YEARS from today."""
+    without them). Kept from today on: a date already past is not « soon »."""
     today = timezone.localdate()
-    window_end = today + relativedelta(years=PRESCRIPTION_SOON_YEARS)
     first_millesimes = first_millesime_dates(
         {commune_id for _, commune_id, _, _ in prescriptible}
     )
@@ -444,7 +425,7 @@ def _set_prescription_dates(prescriptible) -> None:
         if first_millesime is None or first_seen <= first_millesime:
             continue
         prescription_date = first_seen + relativedelta(years=duration_years)
-        if today <= prescription_date < window_end:
+        if prescription_date >= today:
             obj.prescription_date = prescription_date
 
 
@@ -519,33 +500,27 @@ def _rank(
     infos: Dict[int, _ParcelInfo],
     criteria: EligibilityCriteria,
 ) -> List[_ParcelCandidate]:
-    """Lexicographic: the first criterion decides, the next ones break its ties."""
+    """By the sort, its tie broken by the other value it names."""
 
     def key(candidate: _ParcelCandidate):
         info = infos[candidate.parcel_id]
-        values = []
-        for criterion in criteria.ranking_criteria:
-            if criterion == ControlPlanRankingCriterion.OBJECTS_COUNT:
-                values.append(-len(candidate.objects))
-            elif criterion == ControlPlanRankingCriterion.NEW_OBJECTS_COUNT:
-                values.append(-candidate.new_objects_count)
-            elif criterion == ControlPlanRankingCriterion.OBJECT_TYPE_PRIORITY:
-                values.append(
-                    min(
-                        criteria.object_type_ranks[obj.object_type_id]
-                        for obj in candidate.objects.values()
-                    )
-                )
-            elif criterion == ControlPlanRankingCriterion.SMALL_PARCELS:
-                values.append(bisect.bisect_right(PARCEL_AREA_CLASSES, info.contenance))
-            elif criterion == ControlPlanRankingCriterion.PRESCRIPTION_SOON:
-                # the nearest first, the parcels without one after
-                prescription_date = candidate.prescription_date
-                values.append(
-                    prescription_date.toordinal()
-                    if prescription_date
-                    else date.max.toordinal()
-                )
+        objects_count = -len(candidate.objects)
+        last_seen = candidate.last_seen_object_date
+        # the most recent first, the undated after
+        recency = -last_seen.toordinal() if last_seen else 0
+        if criteria.sort == ControlPlanSort.RECENT_DETECTION:
+            values = [recency, objects_count]
+        elif criteria.sort == ControlPlanSort.PRESCRIPTION_SOON:
+            # the nearest first, the parcels without one after
+            prescription_date = candidate.prescription_date
+            values = [
+                prescription_date.toordinal()
+                if prescription_date
+                else date.max.toordinal(),
+                objects_count,
+            ]
+        else:
+            values = [objects_count, recency]
 
         # the cadastral order breaks the remaining ties, the id makes it total
         values.extend(
@@ -961,8 +936,9 @@ class ControlPlanWaveService:
         user: User,
         request_scoped_user_group: Optional[UserGroup] = None,
     ) -> dict:
-        """Sets the eligible objects of the proposed parcels « À contrôler ». Objects the
-        caller may not edit are left out; a parcel left with none is skipped."""
+        """Sets the eligible objects of the proposed parcels « À contrôler » (those already
+        so join the plan as they are). Objects the caller may not edit are left out; a
+        parcel left with none is skipped."""
         with transaction.atomic():
             wave = _lock_draft_wave(wave.pk)
             control_plan = wave.control_plan
@@ -1002,18 +978,17 @@ class ControlPlanWaveService:
                 .filter(id__in=detection_data_ids)
                 .order_by("id")
             }
-            not_controlled_ids = [
+            plannable_ids = [
                 detection_data_id
                 for detection_data_id, detection_data in detection_datas.items()
-                if detection_data.detection_control_status
-                == DetectionControlStatus.NOT_CONTROLLED
+                if detection_data.detection_control_status in PLANNABLE_CONTROL_STATUSES
             ]
             switchable_ids = set(
                 DetectionPermission(
                     user=user, scoped_user_group=request_scoped_user_group
                 )
                 .writable_detections(
-                    Detection.objects.filter(detection_data_id__in=not_controlled_ids)
+                    Detection.objects.filter(detection_data_id__in=plannable_ids)
                 )
                 .values_list("detection_data_id", flat=True)
             )
@@ -1040,21 +1015,34 @@ class ControlPlanWaveService:
 
                 for object_id, obj in candidate.objects.items():
                     detection_data = detection_datas[obj.detection_data_id]
+                    previous = (
+                        detection_data.detection_control_status,
+                        detection_data.detection_validation_status,
+                    )
                     plan_objects.append(
                         ControlPlanParcelObject(
                             control_plan_parcel=row,
                             detection_object_id=object_id,
-                            previous_validation_status=detection_data.detection_validation_status,
+                            previous_control_status=previous[0],
+                            previous_validation_status=previous[1],
                         )
                     )
+                    # « Non vérifié » turns « Suspect », « À contrôler » already or not
                     detection_data.set_detection_control_status(
                         DetectionControlStatus.TO_CONTROL
                     )
+                    if previous == (
+                        detection_data.detection_control_status,
+                        detection_data.detection_validation_status,
+                    ):
+                        continue
                     detection_data.user_last_update = user
                     detection_data.updated_at = now
                     detection_datas_to_update.append(detection_data)
 
                 _apply_candidate(row, candidate, object_types, zone_group_names)
+                # the place in the validated list: the exclusions left holes in the ranking
+                row.rank = len(planned) + 1
                 row.control_plan_parcel_status = ControlPlanParcelStatus.PLANNED
                 row.status_changed_by = user
                 row.status_changed_at = now
@@ -1078,6 +1066,7 @@ class ControlPlanWaveService:
             ControlPlanParcel.objects.bulk_update(
                 planned,
                 [
+                    "rank",
                     "control_plan_parcel_status",
                     "status_changed_by",
                     "status_changed_at",
@@ -1103,7 +1092,8 @@ class ControlPlanWaveService:
 
         return {
             "planned_parcels_count": len(planned),
-            "switched_objects_count": len(detection_datas_to_update),
+            # « À contrôler » now: the ones the plan switched and those already so
+            "switched_objects_count": len(plan_objects),
             "skipped_parcels": [
                 {
                     "id_parcellaire": row.id_parcellaire,
@@ -1179,11 +1169,15 @@ class ControlPlanParcelService:
         return ControlPlanFollowUpStatus.RELEASED
 
     @staticmethod
-    def exclude(plan_parcel: ControlPlanParcel, user: User) -> ControlPlanParcel:
+    def exclude(
+        plan_parcel: ControlPlanParcel, user: User
+    ) -> Tuple[ControlPlanParcel, Optional[ControlPlanParcel]]:
+        """The parcel and, when it was one of the proposed parcels, the first of the
+        waiting list that takes its place."""
         with transaction.atomic():
             if plan_parcel.wave_id is None:
                 raise Conflict("Seule une parcelle proposée peut être écartée")
-            _lock_draft_wave(plan_parcel.wave_id)
+            wave = _lock_draft_wave(plan_parcel.wave_id)
             plan_parcel = ControlPlanParcel.objects.select_for_update().get(
                 pk=plan_parcel.pk
             )
@@ -1193,6 +1187,14 @@ class ControlPlanParcelService:
             ):
                 raise Conflict("Seule une parcelle proposée peut être écartée")
 
+            proposed, waiting = _split_proposals(wave)
+            replacement = (
+                waiting.order_by("rank", "id").first()
+                if not plan_parcel.added_by_agent
+                and proposed.filter(pk=plan_parcel.pk).exists()
+                else None
+            )
+
             plan_parcel.control_plan_parcel_status = ControlPlanParcelStatus.EXCLUDED
             # restored, it goes back to its rank
             plan_parcel.added_by_agent = False
@@ -1200,7 +1202,65 @@ class ControlPlanParcelService:
             plan_parcel.status_changed_at = timezone.now()
             plan_parcel.save()
 
-        return plan_parcel
+        return plan_parcel, replacement
+
+    @staticmethod
+    def live_objects(
+        control_plan: ControlPlan,
+        rows: List[ControlPlanParcel],
+        user: User,
+        request_scoped_user_group: Optional[UserGroup] = None,
+    ) -> Dict[int, List[dict]]:
+        """Per parcel of the draft, its objects to treat as they are now (an agent may have
+        verified some since the proposal was computed), drawn as the map draws them."""
+        draft = control_plan.waves.filter(
+            control_plan_wave_status=ControlPlanWaveStatus.DRAFT
+        ).first()
+        parcel_ids = [row.parcel_id for row in rows if row.parcel_id]
+        if draft is None or not parcel_ids:
+            return {}
+
+        user_group = control_plan.user_group
+        criteria = resolve_criteria(
+            draft.criteria, user, request_scoped_user_group, user_group
+        )
+        candidates = _collect_candidates(
+            user,
+            user_group,
+            criteria,
+            control_plan,
+            parcel_ids=parcel_ids,
+            ranked_draft_id=draft.id,
+        )
+        objects = {
+            obj.detection_data_id: (parcel_id, obj)
+            for parcel_id, candidate in candidates.items()
+            for obj in candidate.objects.values()
+        }
+
+        live: Dict[int, List[dict]] = {}
+        for detection in (
+            Detection.objects.filter(detection_data_id__in=list(objects))
+            .select_related("detection_object__object_type")
+            .order_by("detection_object__object_type__name", "detection_object_id")
+        ):
+            parcel_id, obj = objects[detection.detection_data_id]
+            object_type = detection.detection_object.object_type
+            live.setdefault(parcel_id, []).append(
+                {
+                    "uuid": obj.uuid,
+                    "detection_uuid": str(detection.uuid),
+                    "object_type": {
+                        "uuid": str(object_type.uuid),
+                        "name": object_type.name,
+                        "color": object_type.color,
+                    },
+                    "validation_status": obj.validation_status,
+                    "is_new": obj.is_new,
+                    "geometry": json.loads(detection.geometry.geojson),
+                }
+            )
+        return live
 
     @staticmethod
     def _lock_proposal_row(plan_parcel: ControlPlanParcel, message: str):
@@ -1292,7 +1352,8 @@ class ControlPlanParcelService:
         request_scoped_user_group: Optional[UserGroup] = None,
     ) -> ControlPlanParcel:
         """Undoes what the plan did on the parcel: its objects still « À contrôler » go back
-        to « Non contrôlé », and to « Non vérifié » when the plan had promoted them."""
+        to the control status they had (« Non contrôlé » unless already « À contrôler »),
+        and to « Non vérifié » when the plan had promoted them."""
         with transaction.atomic():
             # a closed plan leaves its statuses as they are
             _lock_active_plan(plan_parcel.control_plan_id)
@@ -1352,20 +1413,27 @@ class ControlPlanParcelService:
                 ):
                     continue
 
+                plan_object = plan_objects[detection.detection_object_id]
                 detection_data.set_detection_control_status(
-                    DetectionControlStatus.NOT_CONTROLLED
+                    plan_object.previous_control_status
                 )
-                previous = plan_objects[
-                    detection.detection_object_id
-                ].previous_validation_status
                 if (
-                    previous == DetectionValidationStatus.DETECTED_NOT_VERIFIED
+                    plan_object.previous_validation_status
+                    == DetectionValidationStatus.DETECTED_NOT_VERIFIED
                     and detection_data.detection_validation_status
                     == DetectionValidationStatus.SUSPECT
                 ):
                     detection_data.detection_validation_status = (
                         DetectionValidationStatus.DETECTED_NOT_VERIFIED
                     )
+                if (
+                    detection_data.detection_control_status
+                    == DetectionControlStatus.TO_CONTROL
+                    and detection_data.detection_validation_status
+                    != DetectionValidationStatus.DETECTED_NOT_VERIFIED
+                ):
+                    # already « À contrôler » before the plan, and still as it left it
+                    continue
                 detection_data.user_last_update = user
                 detection_data.updated_at = now
                 detections_to_check.append(detection)
@@ -1526,9 +1594,25 @@ class ControlPlanService:
 
             return ControlPlan.objects.create(
                 user_group=user_group,
-                name=name or f"Plan de contrôle {timezone.localdate().year}",
+                name=name or ControlPlanService._default_name(user_group),
                 created_by=user,
             )
+
+    @staticmethod
+    def _default_name(user_group: UserGroup) -> str:
+        """« Plan de contrôle 2026 », then « Plan de contrôle 2026 (2) »: the closed plans
+        of a same year are told apart by their name alone where they are cited."""
+        base = f"Plan de contrôle {timezone.localdate().year}"
+        taken = set(
+            ControlPlan.objects.filter(
+                user_group=user_group, deleted=False, name__startswith=base
+            ).values_list("name", flat=True)
+        )
+        name, number = base, 1
+        while name in taken:
+            number += 1
+            name = f"{base} ({number})"
+        return name
 
     @staticmethod
     def close(control_plan: ControlPlan, user: User) -> ControlPlan:
@@ -1641,7 +1725,7 @@ class ControlPlanService:
                     user, request_scoped_user_group, user_group
                 )
             ],
-            detection_data__detection_control_status=DetectionControlStatus.NOT_CONTROLLED,
+            detection_data__detection_control_status__in=PLANNABLE_CONTROL_STATUSES,
         )
         detections = score_at_least(detections, DEFAULT_SCORE_MIN)
         zone_ids = list(group_zones(user_group).values_list("id", flat=True))
