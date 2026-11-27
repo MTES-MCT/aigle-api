@@ -162,26 +162,26 @@ class ControlPlanTestCase(BaseAPITestCase):
             **overrides,
         }
 
-    def create_plan(
-        self,
-        user=None,
-        user_group=None,
-        name="Plan de contrôle 2026",
-        end_date="2026-12-31",
-    ):
+    def create_plan(self, user=None, user_group=None, name="Plan de contrôle 2026"):
         self.authenticate_user(user or self.writer)
         response = self.client.post(
             PLAN_URL,
-            {
-                "userGroupUuid": str((user_group or self.group).uuid),
-                "name": name,
-                "startDate": "2026-01-01",
-                **({"endDate": end_date} if end_date else {}),
-            },
+            {"userGroupUuid": str((user_group or self.group).uuid), "name": name},
             format="json",
         )
         self.assertEqual(response.status_code, 201, response.content)
         return response.json()
+
+    def create_other_group(self, name="Commune plan"):
+        """A second flagged group on the same territory and zones, the writer in it: a
+        group runs one plan at a time, two plans at once belong to two groups."""
+        user_group = create_user_group(name=name, geo_zones=[self.herault])
+        user_group.feature_flags = [FeatureFlag.PLAN_DE_CONTROLE]
+        user_group.save()
+        user_group.object_type_categories.add(self.category)
+        user_group.geo_custom_zones.add(self.zone_a, self.zone_b)
+        add_user_to_group(self.writer, user_group)
+        return user_group
 
     def create_wave(self, plan_uuid, parcels_count=10, **criteria):
         return self.client.post(
@@ -206,9 +206,13 @@ class ControlPlanTestCase(BaseAPITestCase):
         return [row["idParcellaire"] for row in self.section(plan_uuid, section)]
 
     def plan_and_validate(
-        self, parcels_count=10, name="Plan de contrôle 2026", **criteria
+        self,
+        parcels_count=10,
+        name="Plan de contrôle 2026",
+        user_group=None,
+        **criteria,
     ):
-        plan = self.create_plan(name=name)
+        plan = self.create_plan(name=name, user_group=user_group)
         wave = self.create_wave(plan["uuid"], parcels_count=parcels_count, **criteria)
         self.assertEqual(wave.status_code, 201, wave.content)
         response = self.client.post(f"{WAVE_URL}{wave.json()['uuid']}/validate/")

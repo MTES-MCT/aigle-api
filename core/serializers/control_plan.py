@@ -1,4 +1,3 @@
-from django.utils import timezone
 from rest_framework import serializers
 
 from core.constants.control_plan import (
@@ -134,24 +133,10 @@ class ControlPlanValidationResultSerializer(serializers.Serializer):
     skipped_parcels = serializers.ListField(child=serializers.DictField())
 
 
-class ControlPlanInputSerializer(serializers.Serializer):
-    name = serializers.CharField(max_length=255)
-    start_date = serializers.DateField()
-    # none: a follow-up with no end
-    end_date = serializers.DateField(required=False, allow_null=True)
-
-    def validate(self, attrs):
-        start_date = attrs.get("start_date", getattr(self.instance, "start_date", None))
-        end_date = attrs.get("end_date", getattr(self.instance, "end_date", None))
-        if start_date and end_date and end_date < start_date:
-            raise serializers.ValidationError(
-                {"end_date": "La fin de la période précède son début"}
-            )
-        return attrs
-
-
-class ControlPlanCreateSerializer(ControlPlanInputSerializer):
+class ControlPlanCreateSerializer(serializers.Serializer):
     user_group_uuid = serializers.UUIDField()
+    # « Plan de contrôle <year> » when left out
+    name = serializers.CharField(max_length=255, required=False)
 
 
 class ControlPlanSerializer(UuidTimestampedModelSerializerMixin):
@@ -159,12 +144,9 @@ class ControlPlanSerializer(UuidTimestampedModelSerializerMixin):
         model = ControlPlan
         fields = UuidTimestampedModelSerializerMixin.Meta.fields + [
             "name",
-            "start_date",
-            "end_date",
             "control_plan_status",
             "user_group",
             "closed_at",
-            "is_expired",
             "can_edit",
             "validated_waves_count",
             "draft_wave",
@@ -173,7 +155,6 @@ class ControlPlanSerializer(UuidTimestampedModelSerializerMixin):
         ]
 
     user_group = serializers.SerializerMethodField()
-    is_expired = serializers.SerializerMethodField()
     can_edit = serializers.SerializerMethodField()
     validated_waves_count = serializers.SerializerMethodField()
     draft_wave = serializers.SerializerMethodField()
@@ -183,13 +164,6 @@ class ControlPlanSerializer(UuidTimestampedModelSerializerMixin):
 
     def get_user_group(self, obj: ControlPlan):
         return {"uuid": obj.user_group.uuid, "name": obj.user_group.name}
-
-    def get_is_expired(self, obj: ControlPlan):
-        return (
-            obj.control_plan_status == ControlPlanStatus.ACTIVE
-            and obj.end_date is not None
-            and obj.end_date < timezone.localdate()
-        )
 
     def get_can_edit(self, obj: ControlPlan):
         permission = self.context["control_plan_permission"]
@@ -323,4 +297,4 @@ class ControlPlanGroupSerializer(serializers.Serializer):
     name = serializers.CharField()
     user_group_type = serializers.CharField()
     can_edit = serializers.BooleanField()
-    active_control_plans_count = serializers.IntegerField()
+    active_control_plan_uuid = serializers.UUIDField(allow_null=True)

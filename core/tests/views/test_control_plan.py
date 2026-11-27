@@ -83,7 +83,7 @@ class ControlPlanAccessTests(ControlPlanTestCase):
                     "name": self.group.name,
                     "userGroupType": self.group.user_group_type,
                     "canEdit": True,
-                    "activeControlPlansCount": 0,
+                    "activeControlPlanUuid": None,
                 }
             ],
         )
@@ -120,9 +120,7 @@ class ControlPlanAccessTests(ControlPlanTestCase):
         add_user_to_group(self.reader, other_group)
         self.authenticate_user(self.reader)
 
-        response = self.client.patch(
-            f"{PLAN_URL}{plan['uuid']}/", {"name": "Piraté"}, format="json"
-        )
+        response = self.client.post(f"{PLAN_URL}{plan['uuid']}/close/")
 
         self.assertEqual(response.status_code, 403)
 
@@ -159,48 +157,42 @@ class ControlPlanAccessTests(ControlPlanTestCase):
 
 
 class ControlPlanLifecycleTests(ControlPlanTestCase):
-    def test_a_group_runs_several_plans(self):
-        self.create_plan(name="Plan annuel")
-        self.create_plan(name="Opération coup de poing")
-
-        self.assertEqual(
-            sorted(plan["name"] for plan in self.client.get(PLAN_URL).json()),
-            ["Opération coup de poing", "Plan annuel"],
-        )
+    def test_a_group_runs_one_plan_at_a_time(self):
+        plan = self.create_plan()
         (group,) = self.client.get(f"{PLAN_URL}groups/").json()
-        self.assertEqual(group["activeControlPlansCount"], 2)
+        self.assertEqual(group["activeControlPlanUuid"], plan["uuid"])
 
-    def test_a_plan_without_an_end(self):
-        plan = self.create_plan(end_date=None)
-
-        self.assertIsNone(plan["endDate"])
-        self.assertFalse(plan["isExpired"])
-
-        response = self.client.patch(
-            f"{PLAN_URL}{plan['uuid']}/", {"endDate": "2026-06-30"}, format="json"
+        response = self.client.post(
+            PLAN_URL, {"userGroupUuid": str(self.group.uuid)}, format="json"
         )
-        self.assertEqual(response.json()["endDate"], "2026-06-30")
-        response = self.client.patch(
-            f"{PLAN_URL}{plan['uuid']}/", {"endDate": None}, format="json"
-        )
-        self.assertEqual(response.status_code, 200, response.content)
-        self.assertIsNone(response.json()["endDate"])
+        self.assertEqual(response.status_code, 409, response.content)
 
-    def test_the_period_must_end_after_it_starts(self):
+        # closed, it makes way for the next one
+        self.client.post(f"{PLAN_URL}{plan['uuid']}/close/")
+        next_plan = self.create_plan()
+        (group,) = self.client.get(f"{PLAN_URL}groups/").json()
+        self.assertEqual(group["activeControlPlanUuid"], next_plan["uuid"])
+
+    def test_a_plan_is_named_after_its_year_unless_named(self):
         self.authenticate_user(self.writer)
         response = self.client.post(
-            PLAN_URL,
-            {
-                "userGroupUuid": str(self.group.uuid),
-                "name": "Plan",
-                "startDate": "2026-12-31",
-                "endDate": "2026-01-01",
-            },
-            format="json",
+            PLAN_URL, {"userGroupUuid": str(self.group.uuid)}, format="json"
         )
 
-        self.assertEqual(response.status_code, 400)
-        self.assertIn("endDate", response.json())
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(
+            response.json()["name"], f"Plan de contrôle {timezone.localdate().year}"
+        )
+
+    def test_a_plan_has_no_period_to_edit(self):
+        plan = self.create_plan()
+
+        self.assertNotIn("startDate", plan)
+        self.assertNotIn("endDate", plan)
+        response = self.client.patch(
+            f"{PLAN_URL}{plan['uuid']}/", {"name": "Renommé"}, format="json"
+        )
+        self.assertEqual(response.status_code, 405)
 
     def test_closing(self):
         plan = self.create_plan()
@@ -210,17 +202,6 @@ class ControlPlanLifecycleTests(ControlPlanTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["controlPlanStatus"], "CLOSED")
         self.assertFalse(response.json()["canEdit"])
-
-    def test_an_expired_plan_says_so(self):
-        plan = self.create_plan()
-        ControlPlan.objects.filter(uuid=plan["uuid"]).update(
-            end_date=timezone.localdate() - timedelta(days=1),
-            start_date=timezone.localdate() - timedelta(days=30),
-        )
-
-        response = self.client.get(f"{PLAN_URL}{plan['uuid']}/")
-
-        self.assertTrue(response.json()["isExpired"])
 
     def test_a_plan_is_deleted_only_before_its_first_validation(self):
         parcel = self.make_parcel()
@@ -241,12 +222,7 @@ class ControlPlanLifecycleTests(ControlPlanTestCase):
 
         response = self.client.post(
             PLAN_URL,
-            {
-                "userGroupUuid": str(self.group.uuid),
-                "name": "Plan sans zone",
-                "startDate": "2026-01-01",
-                "endDate": "2026-12-31",
-            },
+            {"userGroupUuid": str(self.group.uuid), "name": "Plan sans zone"},
             format="json",
         )
 
@@ -817,8 +793,8 @@ class ControlPlanPrescriptionTests(ControlPlanTestCase):
         )
 
 
-class ControlPlanSeveralPlansTests(ControlPlanTestCase):
-    """A group runs several plans; a parcel follows one active plan at a time."""
+class ControlPlanSuccessivePlansTests(ControlPlanTestCase):
+    """A group runs one plan at a time; another group may plan the same objects."""
 
     def setUp(self):
         super().setUp()
@@ -828,30 +804,22 @@ class ControlPlanSeveralPlansTests(ControlPlanTestCase):
         self.pool_parcel = self.make_parcel()
         self.make_object(self.pool_parcel, object_type=self.piscine)
 
-    def _pools_plan(self, name="Piscines"):
-        plan = self.create_plan(name=name)
+    def _pools_wave(self, plan):
         response = self.create_wave(
             plan["uuid"], objectTypesUuids=[str(self.piscine.uuid)]
         )
         self.assertEqual(response.status_code, 201, response.content)
-        return plan, response.json()
+        return response.json()
 
-    def test_a_parcel_planned_by_another_plan_of_the_group_is_not_proposed(self):
+    def test_a_closed_plan_lets_its_parcels_go(self):
         cabins_plan, _ = self.plan_and_validate(
             name="Cabanes", objectTypesUuids=[str(self.cabane.uuid)]
         )
-
-        pools_plan, wave = self._pools_plan()
-        self.assertEqual(
-            self.proposed_parcel_ids(pools_plan["uuid"]),
-            [self.pool_parcel.id_parcellaire],
-        )
-
-        # closed, the plan lets it go
         self.client.post(f"{PLAN_URL}{cabins_plan['uuid']}/close/")
-        self.client.patch(
-            f"{WAVE_URL}{wave['uuid']}/", {"parcelsCount": 10}, format="json"
-        )
+
+        pools_plan = self.create_plan(name="Piscines")
+        self._pools_wave(pools_plan)
+
         self.assertEqual(
             sorted(self.proposed_parcel_ids(pools_plan["uuid"])),
             sorted(
@@ -859,23 +827,23 @@ class ControlPlanSeveralPlansTests(ControlPlanTestCase):
             ),
         )
 
-    def test_the_second_validation_skips_the_parcel_the_first_planned(self):
+    def test_a_validation_skips_the_parcel_another_group_planned_meanwhile(self):
         cabins_plan = self.create_plan(name="Cabanes")
         cabins_wave = self.create_wave(
             cabins_plan["uuid"], objectTypesUuids=[str(self.cabane.uuid)]
         ).json()
-        _, pools_wave = self._pools_plan()
+        other_plan = self.create_plan(
+            name="Cabanes de la commune", user_group=self.create_other_group()
+        )
+        other_wave = self.create_wave(
+            other_plan["uuid"], objectTypesUuids=[str(self.cabane.uuid)]
+        ).json()
 
         response = self.client.post(f"{WAVE_URL}{cabins_wave['uuid']}/validate/")
         self.assertEqual(response.status_code, 200, response.content)
-        response = self.client.post(f"{WAVE_URL}{pools_wave['uuid']}/validate/")
+        response = self.client.post(f"{WAVE_URL}{other_wave['uuid']}/validate/")
 
-        self.assertEqual(response.status_code, 200, response.content)
-        self.assertEqual(response.json()["plannedParcelsCount"], 1)
-        self.assertEqual(
-            [row["idParcellaire"] for row in response.json()["skippedParcels"]],
-            [self.shared_parcel.id_parcellaire],
-        )
+        self.assertEqual(response.status_code, 409, response.content)
 
     def test_the_other_parcels_to_control_say_where_they_come_from(self):
         # planned by another group's plan
@@ -883,7 +851,7 @@ class ControlPlanSeveralPlansTests(ControlPlanTestCase):
         other_object, (other_detection,) = self.make_object(other_group_parcel)
         other_group = create_user_group(name="Autre DDTM", geo_zones=[self.herault])
         other_plan = ControlPlan.objects.create(
-            user_group=other_group, name="Plan secret", start_date=date(2026, 1, 1)
+            user_group=other_group, name="Plan secret"
         )
         ControlPlanParcelObject.objects.create(
             control_plan_parcel=ControlPlanParcel.objects.create(
@@ -908,16 +876,13 @@ class ControlPlanSeveralPlansTests(ControlPlanTestCase):
         self.make_object(
             by_hand_parcel, detections=[{"control": DetectionControlStatus.TO_CONTROL}]
         )
-        # left « À contrôler » by a closed plan of the group
+        # left « À contrôler » by the group's previous plan
         closed_plan, _ = self.plan_and_validate(
             name="Plan 2025", objectTypesUuids=[str(self.cabane.uuid)]
         )
         self.client.post(f"{PLAN_URL}{closed_plan['uuid']}/close/")
-        # planned by another plan of the group
-        pools_plan, pools_wave = self._pools_plan()
-        self.client.post(f"{WAVE_URL}{pools_wave['uuid']}/validate/")
 
-        plan = self.create_plan(name="Coup de poing")
+        plan = self.create_plan(name="Plan 2026")
         response = self.client.get(f"{PLAN_URL}{plan['uuid']}/out-of-plan/")
 
         self.assertEqual(response.status_code, 200, response.content)
@@ -927,17 +892,12 @@ class ControlPlanSeveralPlansTests(ControlPlanTestCase):
         self.assertEqual(
             origins,
             {
-                # its cabin left by the closed plan, its pool planned by the open one
                 self.shared_parcel.id_parcellaire: [
-                    {"type": "PLAN", "uuid": pools_plan["uuid"], "name": "Piscines"},
                     {
                         "type": "CLOSED_PLAN",
                         "uuid": closed_plan["uuid"],
                         "name": "Plan 2025",
                     },
-                ],
-                self.pool_parcel.id_parcellaire: [
-                    {"type": "PLAN", "uuid": pools_plan["uuid"], "name": "Piscines"}
                 ],
                 other_group_parcel.id_parcellaire: [{"type": "OTHER_GROUP_PLAN"}],
                 by_hand_parcel.id_parcellaire: [{"type": "NONE"}],
@@ -945,27 +905,31 @@ class ControlPlanSeveralPlansTests(ControlPlanTestCase):
         )
 
         # a plan's own parcels are not « other » parcels
-        response = self.client.get(f"{PLAN_URL}{pools_plan['uuid']}/out-of-plan/")
-        self.assertNotIn(
-            self.pool_parcel.id_parcellaire,
-            [row["idParcellaire"] for row in response.json()["results"]],
+        response = self.client.post(
+            f"{WAVE_URL}{self._pools_wave(plan)['uuid']}/validate/"
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        response = self.client.get(f"{PLAN_URL}{plan['uuid']}/out-of-plan/")
+        self.assertEqual(
+            sorted(row["idParcellaire"] for row in response.json()["results"]),
+            sorted([other_group_parcel.id_parcellaire, by_hand_parcel.id_parcellaire]),
         )
 
     def test_the_origin_is_the_plan_that_planned_the_object_last(self):
-        # created first, validated last
-        running_plan, running_wave = self._pools_plan()
-        closed_plan, _ = self.plan_and_validate(
-            name="Plan clos", objectTypesUuids=[str(self.piscine.uuid)]
+        first_plan, _ = self.plan_and_validate(
+            name="Plan 2024", objectTypesUuids=[str(self.piscine.uuid)]
         )
-        self.client.post(f"{PLAN_URL}{closed_plan['uuid']}/close/")
+        self.client.post(f"{PLAN_URL}{first_plan['uuid']}/close/")
         # controlled, then back to « Non contrôlé »: plannable again
         DetectionData.objects.filter(
             detection__detection_object__parcel=self.pool_parcel
         ).update(detection_control_status=DetectionControlStatus.NOT_CONTROLLED)
-        response = self.client.post(f"{WAVE_URL}{running_wave['uuid']}/validate/")
-        self.assertEqual(response.status_code, 200, response.content)
+        second_plan, _ = self.plan_and_validate(
+            name="Plan 2025", objectTypesUuids=[str(self.piscine.uuid)]
+        )
+        self.client.post(f"{PLAN_URL}{second_plan['uuid']}/close/")
 
-        plan = self.create_plan(name="Coup de poing")
+        plan = self.create_plan(name="Plan 2026")
         response = self.client.get(f"{PLAN_URL}{plan['uuid']}/out-of-plan/")
 
         origins = {
@@ -973,7 +937,7 @@ class ControlPlanSeveralPlansTests(ControlPlanTestCase):
         }
         self.assertEqual(
             origins[self.pool_parcel.id_parcellaire],
-            [{"type": "PLAN", "uuid": running_plan["uuid"], "name": "Piscines"}],
+            [{"type": "CLOSED_PLAN", "uuid": second_plan["uuid"], "name": "Plan 2025"}],
         )
 
 
@@ -1798,6 +1762,29 @@ class ControlPlanOptionsTests(ControlPlanTestCase):
                 ("Zone naturelle plan", [str(self.zone_b.uuid)]),
                 ("Zones agricoles plan", [str(self.zone_a.uuid)]),
             ],
+        )
+
+    def test_a_zone_group_carries_its_category_description(self):
+        category = self.zone_a.geo_custom_zone_category
+        category.description = "  Aléa inondation fort du PPRI.  "
+        category.save()
+        self.zone_a.description = "Ignorée : la catégorie l'emporte"
+        self.zone_a.save()
+        self.zone_b.description = "Espace naturel sensible"
+        self.zone_b.save()
+        plan = self.create_plan()
+
+        options = self.client.get(f"{PLAN_URL}{plan['uuid']}/criteria-options/").json()
+
+        self.assertEqual(
+            {
+                group["name"]: group["description"]
+                for group in options["customZoneGroups"]
+            },
+            {
+                "Zone naturelle plan": "Espace naturel sensible",
+                "Zones agricoles plan": "Aléa inondation fort du PPRI.",
+            },
         )
 
     def _join_a_group_with_boats(self):

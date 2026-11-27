@@ -95,10 +95,9 @@ NOT_A_DRAFT_MESSAGE = "Cette vague a déjà été validée"
 DROPPED_DRAFT_MESSAGE = "Cette proposition a été abandonnée entre-temps"
 
 OUT_OF_PLAN_ORIGINS_ORDER = {
-    "PLAN": 0,
-    "CLOSED_PLAN": 1,
-    "OTHER_GROUP_PLAN": 2,
-    "NONE": 3,
+    "CLOSED_PLAN": 0,
+    "OTHER_GROUP_PLAN": 1,
+    "NONE": 2,
 }
 
 
@@ -1501,7 +1500,7 @@ class ControlPlanParcelService:
 class ControlPlanService:
     @staticmethod
     def create(
-        user_group: UserGroup, name: str, start_date, end_date, user: User
+        user_group: UserGroup, user: User, name: Optional[str] = None
     ) -> ControlPlan:
         # a wave needs at least one: the plan could never be computed
         if not group_zones(user_group).exists():
@@ -1513,27 +1512,28 @@ class ControlPlanService:
                 }
             )
 
-        return ControlPlan.objects.create(
-            user_group=user_group,
-            name=name,
-            start_date=start_date,
-            end_date=end_date,
-            created_by=user,
-        )
+        with transaction.atomic():
+            # two members creating at once: the second one waits, then finds the first plan
+            UserGroup.objects.select_for_update(no_key=True).get(pk=user_group.pk)
+            if ControlPlan.objects.filter(
+                user_group=user_group,
+                control_plan_status=ControlPlanStatus.ACTIVE,
+                deleted=False,
+            ).exists():
+                raise Conflict(
+                    "Votre groupe a déjà un plan de contrôle en cours : clôturez-le avant d'en créer un autre"
+                )
 
-    @staticmethod
-    def update(control_plan: ControlPlan, **fields) -> ControlPlan:
-        if control_plan.control_plan_status != ControlPlanStatus.ACTIVE:
-            raise Conflict(CLOSED_PLAN_MESSAGE)
-        for name, value in fields.items():
-            setattr(control_plan, name, value)
-        control_plan.save()
-        return control_plan
+            return ControlPlan.objects.create(
+                user_group=user_group,
+                name=name or f"Plan de contrôle {timezone.localdate().year}",
+                created_by=user,
+            )
 
     @staticmethod
     def close(control_plan: ControlPlan, user: User) -> ControlPlan:
         """Statuses are left as they are: what is still « À contrôler » shows among the
-        other parcels to control of the group's plans."""
+        other parcels to control of the group's next plan."""
         with transaction.atomic():
             control_plan = _lock_active_plan(control_plan.pk)
             for draft in control_plan.waves.filter(
@@ -1607,15 +1607,12 @@ class ControlPlanService:
     @staticmethod
     def groups(permission: ControlPlanPermission) -> List[dict]:
         user_groups = list(permission.accessible_groups().order_by("name"))
-        active_plans_counts = dict(
+        active_plan_uuids = dict(
             ControlPlan.objects.filter(
                 user_group__in=user_groups,
                 control_plan_status=ControlPlanStatus.ACTIVE,
                 deleted=False,
-            )
-            .values("user_group_id")
-            .annotate(count=Count("id"))
-            .values_list("user_group_id", "count")
+            ).values_list("user_group_id", "uuid")
         )
 
         return [
@@ -1624,7 +1621,7 @@ class ControlPlanService:
                 "name": user_group.name,
                 "user_group_type": user_group.user_group_type,
                 "can_edit": permission.can_edit(user_group),
-                "active_control_plans_count": active_plans_counts.get(user_group.id, 0),
+                "active_control_plan_uuid": active_plan_uuids.get(user_group.id),
             }
             for user_group in user_groups
         ]
@@ -1674,7 +1671,8 @@ class ControlPlanService:
         user_group: UserGroup,
     ) -> dict:
         """The plan group's object types; its zones à enjeux grouped as the map layers
-        are (one per category, an uncategorized zone alone)."""
+        are (one per category, an uncategorized zone alone), with the description of the
+        category (of the zone when alone)."""
         object_types = [
             {
                 "uuid": object_type.uuid,
@@ -1701,6 +1699,10 @@ class ControlPlanService:
                     "key": key,
                     "name": category.name if category else zone.name,
                     "color": category.color if category else zone.color,
+                    "description": (
+                        (category.description if category else zone.description) or ""
+                    ).strip()
+                    or None,
                     "custom_zone_uuids": [],
                 },
             )
@@ -1759,8 +1761,8 @@ class ControlPlanService:
     @staticmethod
     def out_of_plan_parcels(user: User, control_plan: ControlPlan) -> QuerySet[Parcel]:
         """« Autres parcelles à contrôler »: parcels of the territory holding an object
-        « À contrôler » the plan did not set: by another plan of the group, open or
-        closed, by another group's plan, or without a plan (by hand, an import)."""
+        « À contrôler » the plan did not set: by a closed plan of the group, by another
+        group's plan, or without a plan (by hand, an import)."""
         from core.services.parcel_filter import ParcelFilterService
 
         user_group = control_plan.user_group
@@ -1807,7 +1809,7 @@ class ControlPlanService:
         control_plan: ControlPlan, object_ids_by_parcel: Dict[int, List[int]]
     ) -> Dict[int, List[dict]]:
         """Where the objects « À contrôler » of each parcel come from, one entry per
-        origin: a plan of the group (open or closed), another group's plan, or none."""
+        origin: a closed plan of the group, another group's plan, or none."""
         object_ids = [
             object_id for ids in object_ids_by_parcel.values() for object_id in ids
         ]
@@ -1840,14 +1842,11 @@ class ControlPlanService:
                 elif plan.user_group_id != control_plan.user_group_id:
                     found.setdefault("OTHER_GROUP", {"type": "OTHER_GROUP_PLAN"})
                 else:
+                    # the group's only active plan is this one: the others are closed
                     found.setdefault(
                         plan.id,
                         {
-                            "type": (
-                                "PLAN"
-                                if plan.control_plan_status == ControlPlanStatus.ACTIVE
-                                else "CLOSED_PLAN"
-                            ),
+                            "type": "CLOSED_PLAN",
                             "uuid": str(plan.uuid),
                             "name": plan.name,
                         },

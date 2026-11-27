@@ -26,7 +26,6 @@ from core.models.control_plan import (
     ControlPlanParcel,
     ControlPlanParcelObject,
     ControlPlanParcelStatus,
-    ControlPlanStatus,
 )
 from core.models.detection import Detection, DetectionSource
 from core.models.detection_authorization import DetectionAuthorization
@@ -211,28 +210,18 @@ def exclude_prescribed(queryset: QuerySet) -> QuerySet:
 def parcels_taken_by_plan(
     control_plan: ControlPlan, ranked_draft_id: Optional[int] = None
 ) -> QuerySet:
-    """Parcels a new computation must skip: planned, excluded or removed ones, and those
-    another active plan of the group planned (a parcel follows one plan at a time). The
+    """Parcels a new computation must skip: planned, excluded or removed ones. The
     exclusions of `ranked_draft_id` are ranked anyway, to keep their place in it."""
-    own = ControlPlanParcel.objects.filter(control_plan=control_plan).exclude(
-        control_plan_parcel_status=ControlPlanParcelStatus.PROPOSED
-    )
+    taken = ControlPlanParcel.objects.filter(
+        control_plan=control_plan, parcel_id__isnull=False
+    ).exclude(control_plan_parcel_status=ControlPlanParcelStatus.PROPOSED)
     if ranked_draft_id is not None:
-        own = own.exclude(
+        taken = taken.exclude(
             wave_id=ranked_draft_id,
             control_plan_parcel_status=ControlPlanParcelStatus.EXCLUDED,
         )
-    other_plans = ControlPlanParcel.objects.filter(
-        control_plan__user_group_id=control_plan.user_group_id,
-        control_plan__control_plan_status=ControlPlanStatus.ACTIVE,
-        control_plan__deleted=False,
-        control_plan_parcel_status=ControlPlanParcelStatus.PLANNED,
-    ).exclude(control_plan=control_plan)
 
-    return ControlPlanParcel.objects.filter(
-        Q(id__in=own.values("id")) | Q(id__in=other_plans.values("id")),
-        parcel_id__isnull=False,
-    ).values("parcel_id")
+    return taken.values("parcel_id")
 
 
 def eligible_detections(

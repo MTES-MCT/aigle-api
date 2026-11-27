@@ -22,7 +22,6 @@ from core.serializers.control_plan import (
     ControlPlanCriteriaSerializer,
     ControlPlanEligibleCountInputSerializer,
     ControlPlanGroupSerializer,
-    ControlPlanInputSerializer,
     ControlPlanOutOfPlanParcelSerializer,
     ControlPlanParcelSerializer,
     ControlPlanSerializer,
@@ -94,7 +93,7 @@ class ControlPlanViewSet(ControlPlanViewSetMixin):
         return (
             self.control_plan_permission.plans()
             .select_related("user_group")
-            .order_by("-start_date", "-created_at")
+            .order_by("-created_at", "-id")
         )
 
     def list(self, request):
@@ -125,30 +124,12 @@ class ControlPlanViewSet(ControlPlanViewSetMixin):
         user_group = self.control_plan_permission.get_group(data["user_group_uuid"])
         self.control_plan_permission.validate_edit(user_group)
         control_plan = ControlPlanService.create(
-            user_group=user_group,
-            name=data["name"],
-            start_date=data["start_date"],
-            end_date=data.get("end_date"),
-            user=request.user,
+            user_group=user_group, name=data.get("name"), user=request.user
         )
 
         return Response(
             self.get_serializer(control_plan).data, status=status.HTTP_201_CREATED
         )
-
-    def partial_update(self, request, uuid=None):
-        control_plan = self.get_object()
-        self.control_plan_permission.validate_edit(control_plan.user_group)
-
-        serializer = ControlPlanInputSerializer(
-            control_plan, data=request.data, partial=True
-        )
-        serializer.is_valid(raise_exception=True)
-        control_plan = ControlPlanService.update(
-            control_plan, **serializer.validated_data
-        )
-
-        return Response(self.get_serializer(control_plan).data)
 
     def destroy(self, request, uuid=None):
         control_plan = self.get_object()
