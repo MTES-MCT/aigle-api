@@ -1,9 +1,11 @@
 from common.views.base import BaseViewSetMixin
+from rest_framework.decorators import action
 
 from core.models.geo_department import GeoDepartment
 from core.models.geo_zone import GeoZoneType
 from core.views.utils.collectivity_scope import scope_by_collectivity
 from core.views.utils.collectivity_search import search_collectivities
+from core.views.utils.type_change_rates import stored_type_change_rates
 from core.serializers.geo_department import (
     GeoDepartmentDetailSerializer,
     GeoDepartmentSerializer,
@@ -11,7 +13,7 @@ from core.serializers.geo_department import (
 from django_filters import FilterSet, CharFilter
 
 from core.utils.filters import UuidInFilter
-from core.utils.permissions import AdminRolePermission
+from core.utils.permissions import AdminRolePermission, SuperAdminRolePermission
 
 
 class GeoDepartmentFilter(FilterSet):
@@ -62,3 +64,16 @@ class GeoDepartmentViewSet(BaseViewSetMixin[GeoDepartment]):
     def get_queryset(self):
         queryset = GeoDepartment.objects.order_by("insee_code")
         return queryset
+
+    @action(
+        methods=["get"],
+        detail=False,
+        url_path="type-change-rates",
+        permission_classes=[SuperAdminRolePermission],
+    )
+    def type_change_rates(self, request):
+        """Per collectivity of the filtered list: the type changes stored for its communes
+        by compute_detection_type_overlaps, added up."""
+        return stored_type_change_rates(
+            self.filter_queryset(self.get_queryset()), "department_id"
+        )

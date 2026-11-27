@@ -39,5 +39,6 @@ from .detection_type_overlap_report import (
     DetectionTypeOverlapReport,
     DetectionTypeOverlapReportObjectType,
 )
+from .geo_commune_type_change import GeoCommuneTypeChange
 
 from .user_action_log import UserActionLog, UserActionLogAction

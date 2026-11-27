@@ -231,7 +231,11 @@ def square(x):
     return Polygon.from_bbox((x, 43.5, x + SIZE, 43.5 + SIZE))
 
 
-class GeoCommuneTypeChangeRatesTests(BaseAPITestCase):
+class TypeChangeScenarioTestCase(BaseAPITestCase):
+    """Montpellier holds prescribable detections of 2024 in zones à enjeux, one of which
+    was another type in 2018; Béziers is covered without detection; Nîmes has no tile
+    set. Shared with the stored rates of the EPCIs and departments."""
+
     def setUp(self):
         super().setUp()
         self.geo_data = create_complete_geo_hierarchy()
@@ -315,6 +319,8 @@ class GeoCommuneTypeChangeRatesTests(BaseAPITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         return response.json()
 
+
+class GeoCommuneTypeChangeRatesTests(TypeChangeScenarioTestCase):
     def test_counts_per_commune(self):
         self._create_scenario()
 

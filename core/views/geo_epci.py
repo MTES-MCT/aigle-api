@@ -1,4 +1,5 @@
 from common.views.base import BaseViewSetMixin
+from rest_framework.decorators import action
 
 from core.models.geo_epci import GeoEpci
 from core.models.geo_zone import GeoZoneType
@@ -6,9 +7,10 @@ from core.serializers.geo_epci import GeoEpciDetailSerializer, GeoEpciSerializer
 from django_filters import FilterSet, CharFilter
 
 from core.utils.filters import UuidInFilter
-from core.utils.permissions import AdminRolePermission
+from core.utils.permissions import AdminRolePermission, SuperAdminRolePermission
 from core.views.utils.collectivity_scope import scope_by_collectivity
 from core.views.utils.collectivity_search import search_collectivities
+from core.views.utils.type_change_rates import stored_type_change_rates
 
 
 class GeoEpciFilter(FilterSet):
@@ -65,3 +67,16 @@ class GeoEpciViewSet(BaseViewSetMixin[GeoEpci]):
     def get_queryset(self):
         # Ordered by name, not by code: a SIREN number carries no meaning for a reader.
         return GeoEpci.objects.order_by("name", "siren_code")
+
+    @action(
+        methods=["get"],
+        detail=False,
+        url_path="type-change-rates",
+        permission_classes=[SuperAdminRolePermission],
+    )
+    def type_change_rates(self, request):
+        """Per collectivity of the filtered list: the type changes stored for its communes
+        by compute_detection_type_overlaps, added up."""
+        return stored_type_change_rates(
+            self.filter_queryset(self.get_queryset()), "epci_id"
+        )

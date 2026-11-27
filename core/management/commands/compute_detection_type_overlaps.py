@@ -27,7 +27,9 @@ class Command(CommandRunTrackerMixin, BaseCommand):
         "Rate of detections of the latest year of a zone that overlap a detection "
         "of another object type, overall, one of the two being prescribable, and per "
         "prescribable object type (all detections, in zones à enjeux, outside them). "
-        "Saved as the zone's report, replacing the previous one"
+        "Saved as the zone's report, replacing the previous one. Also stores, for each "
+        "commune of the zone, its prescribable detections in zones à enjeux whose type "
+        "changed since an older year (the admin lists of EPCIs and departments)"
     )
 
     def add_arguments(self, parser):
@@ -42,6 +44,11 @@ class Command(CommandRunTrackerMixin, BaseCommand):
         geo_zone = GeoZone.objects.filter(uuid=options["geozone_uuid"]).first()
         if not geo_zone:
             raise CommandError(f"Geozone {options['geozone_uuid']} not found")
+
+        communes_count = DetectionTypeOverlapService.save_commune_type_changes(geo_zone)
+        log_event(
+            f"Type changes stored for {communes_count} communes of {geo_zone.name}"
+        )
 
         indicator = DetectionTypeOverlapService.compute_indicator(geo_zone=geo_zone)
         # Not an error: it is queued after every import, a zae one included, which can

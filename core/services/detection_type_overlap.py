@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 from django.db import connection, transaction
-from django.db.models import Exists, OuterRef
+from django.db.models import Count, Exists, Max, Min, OuterRef, Sum
 from django.utils import timezone
 
 from core.constants.detection import PERCENTAGE_SAME_DETECTION_THRESHOLD
@@ -13,6 +13,7 @@ from core.models.detection_type_overlap_report import (
     DetectionTypeOverlapReportObjectType,
 )
 from core.models.geo_commune import GeoCommune
+from core.models.geo_commune_type_change import GeoCommuneTypeChange
 from core.models.geo_custom_zone import GeoCustomZoneStatus
 from core.models.geo_zone import GeoZone
 from core.models.object_type import ObjectType
@@ -345,6 +346,79 @@ class DetectionTypeOverlapService:
             results[commune_id].type_changing_count = type_changing_count
 
         return results
+
+    @staticmethod
+    def save_commune_type_changes(geo_zone: GeoZone) -> int:
+        """Computes and stores the type changes of every commune of the zone (itself, or
+        those of the EPCI, department or region it is), replacing what they had. Returns
+        how many communes were computed."""
+        from core.permissions.user import communes_reachable_from
+
+        commune_ids = list(
+            communes_reachable_from(GeoZone.objects.filter(id=geo_zone.id)).values_list(
+                "id", flat=True
+            )
+        )
+        counts = DetectionTypeOverlapService.compute_commune_type_changes(commune_ids)
+        with transaction.atomic():
+            GeoCommuneTypeChange.objects.filter(commune_id__in=commune_ids).delete()
+            GeoCommuneTypeChange.objects.bulk_create(
+                [
+                    GeoCommuneTypeChange(
+                        commune_id=commune_id,
+                        year=commune_counts.year,
+                        detections_count=commune_counts.detections_count,
+                        type_changing_count=commune_counts.type_changing_count,
+                    )
+                    for commune_id, commune_counts in counts.items()
+                ],
+                batch_size=1000,
+            )
+        return len(counts)
+
+    @staticmethod
+    def aggregate_type_changes(
+        commune_lookup: str, collectivity_ids: List[int]
+    ) -> dict:
+        """Per EPCI or department (`commune_lookup`: the commune field leading to it), the
+        stored type changes of its communes added up: id -> {communes_count,
+        computed_communes_count, first_year, last_year, detections_count,
+        type_changing_count, computed_at}."""
+        totals = {
+            collectivity_id: {
+                "communes_count": communes_count,
+                "computed_communes_count": 0,
+                "first_year": None,
+                "last_year": None,
+                "detections_count": 0,
+                "type_changing_count": 0,
+                "computed_at": None,
+            }
+            for collectivity_id, communes_count in GeoCommune.objects.filter(
+                **{f"{commune_lookup}__in": collectivity_ids}, deleted=False
+            )
+            .values(commune_lookup)
+            .annotate(count=Count("id"))
+            .values_list(commune_lookup, "count")
+        }
+        for row in (
+            GeoCommuneTypeChange.objects.filter(
+                **{f"commune__{commune_lookup}__in": collectivity_ids},
+                commune__deleted=False,
+            )
+            .values(f"commune__{commune_lookup}")
+            .annotate(
+                computed_communes_count=Count("id"),
+                first_year=Min("year"),
+                last_year=Max("year"),
+                detections_count=Sum("detections_count"),
+                type_changing_count=Sum("type_changing_count"),
+                computed_at=Max("updated_at"),
+            )
+        ):
+            collectivity_id = row.pop(f"commune__{commune_lookup}")
+            totals.setdefault(collectivity_id, {"communes_count": 0}).update(row)
+        return totals
 
     @staticmethod
     @transaction.atomic()
