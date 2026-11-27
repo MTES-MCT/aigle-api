@@ -169,11 +169,18 @@ class ParcelViewSet(BaseViewSetMixin[Parcel]):
         queryset = queryset.distinct()
         page = self.paginate_queryset(queryset)
 
-        if page is not None:
-            serializer = self.get_serializer(page, many=True)
-            return self.get_paginated_response(serializer.data)
+        parcels = list(queryset) if page is None else page
+        serializer = self.get_serializer(
+            parcels,
+            many=True,
+            context={
+                **self.get_serializer_context(),
+                "control_statuses": ParcelService.get_control_statuses(parcels),
+            },
+        )
 
-        serializer = self.get_serializer(queryset, many=True)
+        if page is not None:
+            return self.get_paginated_response(serializer.data)
 
         return Response(serializer.data)
 

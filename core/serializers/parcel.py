@@ -150,11 +150,17 @@ class ParcelListItemSerializer(ParcelWithCommuneSerializer):
             "zone_names",
             "detections_count",
             "detections_count_by_object_type",
+            "control_statuses",
         ]
 
     zone_names = serializers.SerializerMethodField()
     detections_count = serializers.SerializerMethodField()
     detections_count_by_object_type = serializers.SerializerMethodField()
+    # [{status, count}], computed for the whole page by the view
+    control_statuses = serializers.SerializerMethodField()
+
+    def get_control_statuses(self, obj: Parcel):
+        return self.context.get("control_statuses", {}).get(obj.id, [])
 
     def get_zone_names(self, obj: Parcel):
         return obj.zone_names or []

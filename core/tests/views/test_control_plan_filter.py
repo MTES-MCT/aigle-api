@@ -108,6 +108,33 @@ class ControlPlanFilterTests(ControlPlanTestCase):
         )
         self.assertEqual(response.data["total"], 2)
 
+    def test_the_parcel_table_says_where_each_parcel_stands(self):
+        self.planned.detection_data.detection_control_status = (
+            DetectionControlStatus.CONTROLLED_FIELD
+        )
+        self.planned.detection_data.save()
+        self.authenticate_user(self.writer)
+
+        response = self.client.get("/api/parcel/list_items/", self.params)
+
+        self.assertEqual(response.status_code, 200, response.content)
+        statuses = {
+            row["id_parcellaire"]: [
+                (item["status"], item["count"]) for item in row["control_statuses"]
+            ]
+            for row in self._rows(response)
+        }
+        # in the order of the workflow, one entry per status of the parcel's objects:
+        # the neighbour the plan left out, then the planned object, controlled since
+        self.assertEqual(
+            statuses[self.planned_parcel.id_parcellaire],
+            [("NOT_CONTROLLED", 1), ("CONTROLLED_FIELD", 1)],
+        )
+        self.assertEqual(
+            statuses[self.by_hand_parcel.id_parcellaire],
+            [("NOT_CONTROLLED", 1), ("TO_CONTROL", 1)],
+        )
+
     def test_the_objects_outside_the_zones_are_left_out(self):
         # drawn by an agent: the map's own zone filter (« ALL ») would keep them
         _, (drawn_planned,) = self.make_object(

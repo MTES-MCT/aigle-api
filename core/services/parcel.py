@@ -1,3 +1,4 @@
+from collections import Counter, defaultdict
 from typing import List, Optional, Dict, Any, TYPE_CHECKING
 from django.db.models import Count, Q, F, Sum, Case, When, Value, IntegerField
 from django.db.models.query import QuerySet
@@ -18,6 +19,47 @@ if TYPE_CHECKING:
 
 
 class ParcelService:
+    @staticmethod
+    def get_control_statuses(parcels: List[Parcel]) -> Dict[int, List[dict]]:
+        """Where each listed parcel stands: the control statuses of its listed objects
+        (the filtered prefetch), each read on the object's current detection and counted,
+        in the order of the workflow. One query for the page."""
+        from core.repository.control_plan import current_detections
+
+        parcel_ids_by_object_id = {
+            detection_object.id: parcel.id
+            for parcel in parcels
+            for detection_object in getattr(
+                parcel, "_prefetched_objects_cache", {}
+            ).get("detection_objects", [])
+        }
+        counters: Dict[int, Counter] = defaultdict(Counter)
+        for detection_object_id, control_status in (
+            current_detections()
+            .filter(detection_object_id__in=parcel_ids_by_object_id.keys())
+            .values_list(
+                "detection_object_id", "detection_data__detection_control_status"
+            )
+        ):
+            if control_status:
+                counters[parcel_ids_by_object_id[detection_object_id]][
+                    control_status
+                ] += 1
+
+        order = {
+            control_status: index
+            for index, control_status in enumerate(DetectionControlStatus.values)
+        }
+        return {
+            parcel_id: [
+                {"status": control_status, "count": count}
+                for control_status, count in sorted(
+                    counter.items(), key=lambda item: order.get(item[0], len(order))
+                )
+            ]
+            for parcel_id, counter in counters.items()
+        }
+
     @staticmethod
     def get_parcel_detail(
         uuid: str,
