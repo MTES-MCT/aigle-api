@@ -190,6 +190,8 @@ REST_FRAMEWORK = {
         # Formulaire de contact public : chaque appel déclenche un envoi SMTP synchrone,
         # donc un plafond horaire bien plus bas que "anon" (qui est par minute).
         "contact": os.environ.get("THROTTLE_CONTACT", "10/hour"),
+        # Bandeau de la page de connexion : appelé à chaque affichage du formulaire.
+        "site_banner_login": os.environ.get("THROTTLE_SITE_BANNER_LOGIN", "120/min"),
     },
     "DEFAULT_RENDERER_CLASSES": (
         "djangorestframework_camel_case.render.CamelCaseJSONRenderer",

@@ -15,6 +15,7 @@ REST_FRAMEWORK = {
         "user": None,
         "login": None,
         "contact": None,
+        "site_banner_login": None,
     },
 }
 

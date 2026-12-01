@@ -16,6 +16,16 @@ class SiteBannerType(models.TextChoices):
     ALERT = "ALERT", "ALERT"
 
 
+class SiteBannerPlacement(models.TextChoices):
+    APP = "APP", "APP"
+    LOGIN = "LOGIN", "LOGIN"
+    APP_AND_LOGIN = "APP_AND_LOGIN", "APP_AND_LOGIN"
+
+
+APP_PLACEMENTS = [SiteBannerPlacement.APP, SiteBannerPlacement.APP_AND_LOGIN]
+LOGIN_PLACEMENTS = [SiteBannerPlacement.LOGIN, SiteBannerPlacement.APP_AND_LOGIN]
+
+
 class SiteBanner(TimestampedModelMixin, UuidModelMixin):
     title = models.CharField(max_length=DEFAULT_MAX_LENGTH)
     # Sanitized HTML from the admin rich text editor.
@@ -26,6 +36,12 @@ class SiteBanner(TimestampedModelMixin, UuidModelMixin):
         default=SiteBannerType.INFO,
     )
     visible = models.BooleanField(default=False)
+    # every page of the app once logged in, the login page, or both
+    placement = models.CharField(
+        max_length=DEFAULT_MAX_LENGTH,
+        choices=SiteBannerPlacement.choices,
+        default=SiteBannerPlacement.APP,
+    )
     # [{"label": ..., "url": ...}]: buttons under the text, opened in a new tab.
     links = models.JSONField(default=list, blank=True)
 

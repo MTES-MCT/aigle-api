@@ -14,6 +14,7 @@ class SiteBannerService:
         body: str,
         banner_type: str,
         visible: bool,
+        placement: str,
         links: List[dict],
     ) -> SiteBanner:
         banner, _ = SiteBanner.objects.update_or_create(
@@ -23,6 +24,7 @@ class SiteBannerService:
                 "body": body,
                 "banner_type": banner_type,
                 "visible": visible,
+                "placement": placement,
                 "links": links,
             },
         )

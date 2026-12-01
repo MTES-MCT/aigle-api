@@ -28,8 +28,19 @@ class SiteBannerSerializer(UuidTimestampedModelSerializerMixin):
             "body",
             "banner_type",
             "visible",
+            "placement",
             "links",
         ]
+
+    links = SiteBannerLinkSerializer(many=True, read_only=True)
+
+
+class SiteBannerPublicSerializer(serializers.ModelSerializer):
+    """What the login page shows, to anyone."""
+
+    class Meta:
+        model = SiteBanner
+        fields = ["title", "body", "banner_type", "links"]
 
     links = SiteBannerLinkSerializer(many=True, read_only=True)
 
@@ -37,10 +48,11 @@ class SiteBannerSerializer(UuidTimestampedModelSerializerMixin):
 class SiteBannerInputSerializer(serializers.ModelSerializer):
     class Meta:
         model = SiteBanner
-        fields = ["title", "body", "banner_type", "visible", "links"]
+        fields = ["title", "body", "banner_type", "visible", "placement", "links"]
         extra_kwargs = {
             "banner_type": {"required": True},
             "visible": {"required": True},
+            "placement": {"required": True},
         }
 
     links = SiteBannerLinkSerializer(many=True, required=False)

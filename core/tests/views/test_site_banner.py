@@ -2,7 +2,12 @@ from django.urls import reverse
 from rest_framework import status
 
 from core.models import UserActionLog, UserRole
-from core.models.site_banner import SITE_BANNER_ID, SiteBanner, SiteBannerType
+from core.models.site_banner import (
+    SITE_BANNER_ID,
+    SiteBanner,
+    SiteBannerPlacement,
+    SiteBannerType,
+)
 from core.tests.base import BaseAPITestCase
 from core.tests.fixtures.users import (
     create_admin,
@@ -17,6 +22,7 @@ BANNER_BODY = {
     "body": "<p>En tant qu’administrateur, vous devez <strong>dès à présent</strong> vous connecter via ProConnect.</p>",
     "bannerType": "WARNING",
     "visible": True,
+    "placement": "APP_AND_LOGIN",
     "links": [
         {"label": "Passer à ProConnect", "url": "https://www.proconnect.gouv.fr/"},
         {
@@ -35,6 +41,7 @@ def create_banner(**kwargs) -> SiteBanner:
             "body": "<p>AIGLE sera indisponible de 12h à 14h.</p>",
             "banner_type": SiteBannerType.INFO,
             "visible": True,
+            "placement": SiteBannerPlacement.APP,
             "links": [{"label": "En savoir plus", "url": "https://example.com"}],
             **kwargs,
         }
@@ -86,9 +93,35 @@ class SiteBannerViewTests(BaseAPITestCase):
         self.assertEqual(data["title"], "Maintenance jeudi")
         self.assertEqual(data["bannerType"], "INFO")
         self.assertTrue(data["visible"])
+        self.assertEqual(data["placement"], "APP")
         self.assertEqual(
             data["links"], [{"label": "En savoir plus", "url": "https://example.com"}]
         )
+
+    def test_get_by_placement(self):
+        banner = create_banner()
+
+        for placement, shown in [
+            (SiteBannerPlacement.APP, True),
+            (SiteBannerPlacement.APP_AND_LOGIN, True),
+            (SiteBannerPlacement.LOGIN, False),
+        ]:
+            with self.subTest(placement=placement):
+                banner.placement = placement
+                banner.save()
+
+                self.authenticate_user(self.regular)
+                response = self.client.get(self.url)
+                self.assertEqual(
+                    response.status_code,
+                    status.HTTP_200_OK if shown else status.HTTP_204_NO_CONTENT,
+                )
+
+                # the super admins edit it wherever it is shown
+                self.authenticate_user(self.super_admin)
+                response = self.client.get(self.url)
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                self.assertEqual(response.json()["placement"], placement)
 
     def test_get_hidden_banner(self):
         create_banner(visible=False)
@@ -125,11 +158,17 @@ class SiteBannerViewTests(BaseAPITestCase):
         data = response.json()
         self.assertEqual(data["title"], BANNER_BODY["title"])
         self.assertEqual(data["bannerType"], "WARNING")
+        self.assertEqual(data["placement"], "APP_AND_LOGIN")
         self.assertEqual(data["links"], BANNER_BODY["links"])
         first_updated_at = data["updatedAt"]
 
         response = self.put_banner(
-            {"title": "Nouvelle version", "bannerType": "ALERT", "visible": False}
+            {
+                "title": "Nouvelle version",
+                "bannerType": "ALERT",
+                "visible": False,
+                "placement": "LOGIN",
+            }
         )
         self.assertEqual(response.status_code, status.HTTP_200_OK)
 
@@ -140,6 +179,7 @@ class SiteBannerViewTests(BaseAPITestCase):
         self.assertEqual(banner.title, "Nouvelle version")
         self.assertEqual(banner.banner_type, SiteBannerType.ALERT)
         self.assertFalse(banner.visible)
+        self.assertEqual(banner.placement, SiteBannerPlacement.LOGIN)
         # a PUT replaces the whole banner
         self.assertEqual(banner.body, "")
         self.assertEqual(banner.links, [])
@@ -178,6 +218,15 @@ class SiteBannerViewTests(BaseAPITestCase):
                 "title",
             ),
             ({**BANNER_BODY, "bannerType": "SUCCESS"}, "bannerType"),
+            ({**BANNER_BODY, "placement": "EVERYWHERE"}, "placement"),
+            (
+                {
+                    key: value
+                    for key, value in BANNER_BODY.items()
+                    if key != "placement"
+                },
+                "placement",
+            ),
             (
                 {key: value for key, value in BANNER_BODY.items() if key != "visible"},
                 "visible",
@@ -247,3 +296,61 @@ class SiteBannerViewTests(BaseAPITestCase):
 
         log = UserActionLog.objects.get(user=self.super_admin)
         self.assertEqual(log.route, self.url)
+
+
+class SiteBannerLoginViewTests(BaseAPITestCase):
+    def setUp(self):
+        super().setUp()
+        self.url = reverse("SiteBannerLoginView")
+
+    def test_without_banner(self):
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+
+    def test_by_placement(self):
+        banner = create_banner()
+
+        for placement, shown in [
+            (SiteBannerPlacement.APP, False),
+            (SiteBannerPlacement.LOGIN, True),
+            (SiteBannerPlacement.APP_AND_LOGIN, True),
+        ]:
+            with self.subTest(placement=placement):
+                banner.placement = placement
+                banner.save()
+                response = self.client.get(self.url)
+                self.assertEqual(
+                    response.status_code,
+                    status.HTTP_200_OK if shown else status.HTTP_204_NO_CONTENT,
+                )
+
+    def test_hidden_banner(self):
+        create_banner(placement=SiteBannerPlacement.LOGIN, visible=False)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+
+    def test_only_what_is_shown(self):
+        create_banner(placement=SiteBannerPlacement.LOGIN)
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response.json(),
+            {
+                "title": "Maintenance jeudi",
+                "body": "<p>AIGLE sera indisponible de 12h à 14h.</p>",
+                "bannerType": "INFO",
+                "links": [{"label": "En savoir plus", "url": "https://example.com"}],
+            },
+        )
+
+    def test_stale_token_ignored(self):
+        create_banner(placement=SiteBannerPlacement.LOGIN)
+        self.client.credentials(HTTP_AUTHORIZATION="JWT not-a-token")
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def test_read_only(self):
+        response = self.client.put(self.url, BANNER_BODY, format="json")
+        self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+        self.assertFalse(SiteBanner.objects.exists())
