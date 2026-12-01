@@ -20,6 +20,7 @@ from core.views.object_type import ObjectTypeViewSet
 from core.views.object_type_category import ObjectTypeCategoryViewSet
 from core.views.parcel import ParcelViewSet
 from core.views.path_validation_progress import PathValidationProgressView
+from core.views.site_banner import SiteBannerView
 from core.views.run_command import CommandAsyncViewSet
 from core.views.statistics.ddtm_activity import (
     StatisticsDdtmActivityGroupsActivityView,
@@ -109,6 +110,7 @@ urlpatterns += [
         PathValidationProgressView.as_view(),
         name="PathValidationProgressView",
     ),
+    path("site-banner/", SiteBannerView.as_view(), name="SiteBannerView"),
     path("external/test/", ExternalAPITestView.as_view(), name="ExternalAPITestView"),
     path(
         "external/update-control-status/",
