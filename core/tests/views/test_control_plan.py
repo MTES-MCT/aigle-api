@@ -1,5 +1,6 @@
 from datetime import date, timedelta
 from unittest import mock
+from uuid import uuid4
 
 from django.contrib.gis.geos import Point
 from django.core.management import call_command
@@ -1624,6 +1625,25 @@ class ControlPlanFollowUpTests(ControlPlanTestCase):
         self._set_control(DetectionControlStatus.NOT_CONTROLLED)
         self.assertEqual(self._counters()["released"], 1)
 
+    def test_planned_parcels_list_their_objects_as_they_are_now(self):
+        (row,) = self.section(self.plan["uuid"], "PLANNED")
+        (planned_object,) = row["objects"]
+        self.assertEqual(
+            planned_object["uuid"], str(self.detection.detection_object.uuid)
+        )
+        self.assertEqual(planned_object["detectionUuid"], str(self.detection.uuid))
+        self.assertEqual(planned_object["controlStatus"], "TO_CONTROL")
+        self.assertEqual(planned_object["validationStatus"], "SUSPECT")
+        self.assertTrue(planned_object["isNew"])
+        self.assertEqual(planned_object["objectType"]["name"], "Cabane plan")
+
+        # treated, it stays on its parcel: the follow-up shows it
+        self._set_control(DetectionControlStatus.CONTROLLED_FIELD)
+        (row,) = self.section(self.plan["uuid"], "PLANNED")
+        self.assertEqual(
+            [obj["controlStatus"] for obj in row["objects"]], ["CONTROLLED_FIELD"]
+        )
+
     def test_removal_undoes_what_the_plan_did(self):
         row = self.section(self.plan["uuid"], "PLANNED")[0]
 
@@ -2062,3 +2082,277 @@ class ControlPlanSideEffectsTests(ControlPlanTestCase):
                 detection_object_id=detection_object.id
             ).exists()
         )
+
+
+class ControlPlanObjectSheetTests(ControlPlanTestCase):
+    """The plan section of an object's sheet on the map, and the parcel it adds by hand."""
+
+    STATUS_URL = f"{PLAN_URL}object-status/"
+
+    def setUp(self):
+        super().setUp()
+        self.planned_parcel = self.make_parcel()
+        self.planned_object, _ = self.make_object(self.planned_parcel)
+
+    def status(self, detection_object, user=None):
+        self.authenticate_user(user or self.writer)
+        response = self.client.get(
+            self.STATUS_URL, {"detectionObjectUuid": str(detection_object.uuid)}
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        return response.json()
+
+    def state(self, detection_object, user=None):
+        (status,) = self.status(detection_object, user)
+        return status["state"]
+
+    def add(self, plan_uuid, parcel, user=None):
+        self.authenticate_user(user or self.writer)
+        return self.client.post(
+            f"{PLAN_URL}{plan_uuid}/add-parcel/",
+            {"parcelUuid": str(parcel.uuid)},
+            format="json",
+        )
+
+    def data_of(self, detection):
+        return DetectionData.objects.get(id=detection.detection_data_id)
+
+    def test_access(self):
+        params = {"detectionObjectUuid": str(self.planned_object.uuid)}
+        self.assertEqual(self.client.get(self.STATUS_URL, params).status_code, 401)
+
+        outsider = create_regular_user(email="plan-outsider@test.com")
+        add_user_to_group(
+            outsider, create_user_group(name="Sans flag", geo_zones=[self.herault])
+        )
+        self.authenticate_user(outsider)
+        self.assertEqual(self.client.get(self.STATUS_URL, params).status_code, 403)
+
+        self.authenticate_user(self.writer)
+        self.assertEqual(self.client.get(self.STATUS_URL).status_code, 400)
+        for unknown in ("not-a-uuid", str(uuid4())):
+            self.assertEqual(
+                self.client.get(
+                    self.STATUS_URL, {"detectionObjectUuid": unknown}
+                ).status_code,
+                404,
+            )
+
+    def test_without_a_plan(self):
+        (status,) = self.status(self.planned_object)
+
+        self.assertEqual(status["state"], "NO_PLAN")
+        self.assertIsNone(status["controlPlan"])
+        self.assertTrue(status["canEdit"])
+        self.assertEqual(status["userGroup"]["uuid"], str(self.group.uuid))
+        self.assertFalse(self.status(self.planned_object, self.reader)[0]["canEdit"])
+
+    def test_one_status_per_group_whose_territory_holds_the_object(self):
+        other_group = self.create_other_group()
+        plan, _ = self.plan_and_validate(user_group=other_group)
+
+        statuses = self.status(self.planned_object)
+
+        self.assertEqual(
+            [
+                (status["userGroup"]["name"], status["state"], status["controlPlan"])
+                for status in statuses
+            ],
+            [
+                (
+                    "Commune plan",
+                    "OBJECT_IN_PLAN",
+                    {"uuid": plan["uuid"], "name": plan["name"]},
+                ),
+                ("DDTM 34 plan", "NO_PLAN", None),
+            ],
+        )
+
+        outside, _ = self.make_object(self.make_parcel(commune=self.nimes))
+        self.assertEqual(self.status(outside), [])
+
+    def test_a_plan_in_preparation_takes_no_parcel_by_hand(self):
+        plan = self.create_plan()
+
+        self.assertEqual(self.state(self.planned_object), "IN_PREPARATION")
+        self.assertEqual(self.add(plan["uuid"], self.planned_parcel).status_code, 409)
+
+    def test_an_object_of_the_plan_and_an_object_on_a_parcel_of_the_plan(self):
+        plan, _ = self.plan_and_validate()
+        detected_since, _ = self.make_object(self.planned_parcel)
+
+        (status,) = self.status(self.planned_object)
+
+        self.assertEqual(status["state"], "OBJECT_IN_PLAN")
+        self.assertEqual(status["controlPlan"]["uuid"], plan["uuid"])
+        self.assertEqual(self.state(detected_since), "PARCEL_IN_PLAN")
+        self.assertEqual(self.add(plan["uuid"], self.planned_parcel).status_code, 409)
+
+    def test_adding_a_parcel_by_hand(self):
+        plan, _ = self.plan_and_validate()
+        parcel = self.make_parcel()
+        # outside the zones à enjeux: the agent picked the parcel
+        detection_object, (detection,) = self.make_object(
+            parcel,
+            zones=(),
+            detections=[
+                {"validation": DetectionValidationStatus.DETECTED_NOT_VERIFIED}
+            ],
+        )
+        self.make_object(parcel, object_type=self.piscine, zones=("b",))
+        # left as they are
+        legitimate, (legitimate_detection,) = self.make_object(
+            parcel, detections=[{"validation": DetectionValidationStatus.LEGITIMATE}]
+        )
+        self.make_object(
+            parcel,
+            detections=[{"prescription": DetectionPrescriptionStatus.PRESCRIBED}],
+        )
+        self.make_object(parcel, detections=[{"score": 0.1}])
+
+        (status,) = self.status(detection_object)
+        self.assertEqual(status["state"], "ADDABLE")
+        self.assertEqual(status["plannableObjectsCount"], 2)
+
+        response = self.add(plan["uuid"], parcel)
+
+        self.assertEqual(response.status_code, 201, response.content)
+        row = response.json()
+        self.assertEqual(row["controlPlanParcelStatus"], "PLANNED")
+        self.assertIsNone(row["waveNumber"])
+        self.assertEqual(row["objectsCount"], 2)
+        self.assertEqual(row["zoneNames"], ["Zone naturelle plan"])
+        self.assertEqual(row["followUpStatus"], "TO_CONTROL")
+
+        data = self.data_of(detection)
+        self.assertEqual(
+            data.detection_control_status, DetectionControlStatus.TO_CONTROL
+        )
+        self.assertEqual(
+            data.detection_validation_status, DetectionValidationStatus.SUSPECT
+        )
+        self.assertEqual(data.user_last_update, self.writer)
+        self.assertEqual(
+            data.history.order_by("-history_date", "-history_id")
+            .first()
+            .history_change_reason,
+            CONTROL_PLAN_HISTORY_CHANGE_REASON,
+        )
+        self.assertEqual(
+            self.data_of(legitimate_detection).detection_control_status,
+            DetectionControlStatus.NOT_CONTROLLED,
+        )
+
+        self.assertEqual(self.state(detection_object), "OBJECT_IN_PLAN")
+        self.assertEqual(self.state(legitimate), "PARCEL_IN_PLAN")
+        # after the parcels of the waves
+        self.assertEqual(
+            self.proposed_parcel_ids(plan["uuid"], "PLANNED"),
+            [self.planned_parcel.id_parcellaire, parcel.id_parcellaire],
+        )
+        counters = self.client.get(f"{PLAN_URL}{plan['uuid']}/").json()["counters"]
+        self.assertEqual((counters["planned"], counters["toControl"]), (2, 2))
+
+    def test_a_parcel_added_by_hand_is_removed_then_added_again(self):
+        plan, _ = self.plan_and_validate()
+        parcel = self.make_parcel()
+        detection_object, (detection,) = self.make_object(
+            parcel,
+            detections=[
+                {"validation": DetectionValidationStatus.DETECTED_NOT_VERIFIED}
+            ],
+        )
+        row = self.add(plan["uuid"], parcel).json()
+
+        response = self.client.post(f"{PARCEL_URL}{row['uuid']}/remove/")
+
+        self.assertEqual(response.status_code, 200, response.content)
+        data = self.data_of(detection)
+        self.assertEqual(
+            (data.detection_control_status, data.detection_validation_status),
+            (
+                DetectionControlStatus.NOT_CONTROLLED,
+                DetectionValidationStatus.DETECTED_NOT_VERIFIED,
+            ),
+        )
+        self.assertEqual(self.state(detection_object), "ADDABLE")
+
+        self.assertEqual(self.add(plan["uuid"], parcel).status_code, 201)
+        self.assertEqual(self.section(plan["uuid"], "REMOVED"), [])
+        self.assertEqual(self.state(detection_object), "OBJECT_IN_PLAN")
+
+    def test_a_parcel_of_the_next_wave_is_planned_at_once(self):
+        plan, _ = self.plan_and_validate()
+        proposed, excluded = self.make_parcel(), self.make_parcel()
+        self.make_object(proposed)
+        self.make_object(excluded)
+        self.assertEqual(self.create_wave(plan["uuid"]).status_code, 201)
+        (excluded_row,) = [
+            row
+            for row in self.section(plan["uuid"], "PROPOSED")
+            if row["idParcellaire"] == excluded.id_parcellaire
+        ]
+        self.client.post(f"{PARCEL_URL}{excluded_row['uuid']}/exclude/")
+
+        for parcel in (proposed, excluded):
+            self.assertEqual(self.add(plan["uuid"], parcel).status_code, 201)
+
+        self.assertEqual(self.proposed_parcel_ids(plan["uuid"]), [])
+        self.assertEqual(self.section(plan["uuid"], "EXCLUDED"), [])
+        self.assertEqual(
+            self.proposed_parcel_ids(plan["uuid"], "PLANNED"),
+            [
+                self.planned_parcel.id_parcellaire,
+                proposed.id_parcellaire,
+                excluded.id_parcellaire,
+            ],
+        )
+
+    def test_a_parcel_with_nothing_to_control(self):
+        plan, _ = self.plan_and_validate()
+        parcel = self.make_parcel()
+        controlled, _ = self.make_object(
+            parcel, detections=[{"control": DetectionControlStatus.CONTROLLED_FIELD}]
+        )
+        without_parcel, _ = self.make_object(None)
+
+        self.assertEqual(self.state(controlled), "NOTHING_TO_CONTROL")
+        self.assertEqual(self.add(plan["uuid"], parcel).status_code, 409)
+        self.assertEqual(self.state(without_parcel), "NO_PARCEL")
+
+    def test_a_reader_sees_but_cannot_add(self):
+        plan, _ = self.plan_and_validate()
+        parcel = self.make_parcel()
+        detection_object, (detection,) = self.make_object(parcel)
+
+        (status,) = self.status(detection_object, self.reader)
+
+        self.assertEqual(status["state"], "ADDABLE")
+        self.assertFalse(status["canEdit"])
+        self.assertEqual(self.add(plan["uuid"], parcel, self.reader).status_code, 403)
+        self.assertEqual(
+            self.data_of(detection).detection_control_status,
+            DetectionControlStatus.NOT_CONTROLLED,
+        )
+
+    def test_a_parcel_outside_the_territory_or_unknown(self):
+        plan, _ = self.plan_and_validate()
+        outside = self.make_parcel(commune=self.nimes)
+        self.make_object(outside)
+
+        self.assertEqual(self.add(plan["uuid"], outside).status_code, 400)
+        response = self.client.post(
+            f"{PLAN_URL}{plan['uuid']}/add-parcel/",
+            {"parcelUuid": str(uuid4())},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 404)
+
+    def test_a_closed_plan_takes_no_parcel(self):
+        plan, _ = self.plan_and_validate()
+        parcel = self.make_parcel()
+        detection_object, _ = self.make_object(parcel)
+        self.client.post(f"{PLAN_URL}{plan['uuid']}/close/")
+
+        self.assertEqual(self.state(detection_object), "NO_PLAN")
+        self.assertEqual(self.add(plan["uuid"], parcel).status_code, 409)

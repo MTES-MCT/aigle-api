@@ -114,7 +114,8 @@ class ControlPlanParcel(TimestampedModelMixin, UuidModelMixin):
     control_plan = models.ForeignKey(
         ControlPlan, related_name="control_plan_parcels", on_delete=models.CASCADE
     )
-    # null once the draft that excluded it was dropped: the exclusion stays for the plan
+    # null once the draft that excluded it was dropped (the exclusion stays for the plan),
+    # or for a parcel an agent added to the plan by hand
     wave = models.ForeignKey(
         ControlPlanWave,
         related_name="control_plan_parcels",

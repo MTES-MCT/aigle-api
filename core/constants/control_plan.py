@@ -85,3 +85,18 @@ class ControlPlanParcelSection(models.TextChoices):
     EXCLUDED = "EXCLUDED", "EXCLUDED"
     PLANNED = "PLANNED", "PLANNED"
     REMOVED = "REMOVED", "REMOVED"
+
+
+class ControlPlanObjectState(models.TextChoices):
+    """Where an object stands in a group's active plan, for its sheet on the map."""
+
+    NO_PLAN = "NO_PLAN", "NO_PLAN"
+    OBJECT_IN_PLAN = "OBJECT_IN_PLAN", "OBJECT_IN_PLAN"
+    # its parcel is in the plan, not the object (another type, detected since…)
+    PARCEL_IN_PLAN = "PARCEL_IN_PLAN", "PARCEL_IN_PLAN"
+    # no wave validated yet: the plan takes no parcel by hand
+    IN_PREPARATION = "IN_PREPARATION", "IN_PREPARATION"
+    NO_PARCEL = "NO_PARCEL", "NO_PARCEL"
+    # none of the parcel's objects can turn « À contrôler »
+    NOTHING_TO_CONTROL = "NOTHING_TO_CONTROL", "NOTHING_TO_CONTROL"
+    ADDABLE = "ADDABLE", "ADDABLE"

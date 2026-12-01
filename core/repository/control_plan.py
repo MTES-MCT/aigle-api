@@ -69,6 +69,8 @@ class EligibilityCriteria:
     min_objects_count: int
     # a ControlPlanSort
     sort: str
+    # False for a parcel an agent adds by hand: the zones then only name where its objects are
+    zones_required: bool = True
 
     @property
     def zone_ids(self) -> List[int]:
@@ -245,7 +247,8 @@ def eligible_detections(
         detection_data__detection_control_status__in=PLANNABLE_CONTROL_STATUSES,
     )
     queryset = score_at_least(queryset, criteria.score_min)
-    queryset = in_zones(queryset, criteria.zone_ids)
+    if criteria.zones_required:
+        queryset = in_zones(queryset, criteria.zone_ids)
 
     if not criteria.include_prescribed:
         queryset = exclude_prescribed(queryset)

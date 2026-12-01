@@ -16,8 +16,11 @@ from core.models.control_plan import (
     ControlPlanStatus,
     ControlPlanWave,
 )
+from core.models.detection_object import DetectionObject
+from core.models.parcel import Parcel
 from core.permissions.control_plan import ControlPlanPermission
 from core.serializers.control_plan import (
+    ControlPlanAddParcelInputSerializer,
     ControlPlanCreateSerializer,
     ControlPlanCriteriaSerializer,
     ControlPlanEligibleCountInputSerializer,
@@ -168,6 +171,69 @@ class ControlPlanViewSet(ControlPlanViewSetMixin):
             ControlPlanGroupSerializer(
                 ControlPlanService.groups(self.control_plan_permission), many=True
             ).data
+        )
+
+    @action(methods=["get"], detail=False, url_path="object-status")
+    def object_status(self, request):
+        """The sheet of an object on the map: whether it, or its parcel, is in the plan."""
+        detection_object_uuid = request.query_params.get("detectionObjectUuid")
+        if not detection_object_uuid:
+            raise ValidationError({"detectionObjectUuid": "Ce paramètre est requis"})
+
+        try:
+            detection_object = (
+                DetectionObject.objects.filter(
+                    uuid=detection_object_uuid, deleted=False
+                )
+                .select_related("parcel")
+                .defer("parcel__geometry")
+                .first()
+            )
+        except DjangoValidationError:
+            # a malformed uuid
+            detection_object = None
+        if detection_object is None:
+            raise Http404("Objet introuvable")
+
+        return Response(
+            ControlPlanService.object_status(
+                self.control_plan_permission, detection_object
+            )
+        )
+
+    @action(methods=["post"], detail=True, url_path="add-parcel")
+    def add_parcel(self, request, uuid=None):
+        control_plan = self.get_object()
+        self.control_plan_permission.validate_edit(control_plan.user_group)
+
+        serializer = ControlPlanAddParcelInputSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        parcel = (
+            Parcel.objects.filter(
+                uuid=serializer.validated_data["parcel_uuid"], deleted=False
+            )
+            .defer("geometry")
+            .first()
+        )
+        if parcel is None:
+            raise Http404("Parcelle introuvable")
+
+        row = ControlPlanParcelService.add(
+            control_plan,
+            parcel,
+            user=request.user,
+            request_scoped_user_group=self.scoped_user_group,
+        )
+        row = (
+            ControlPlanParcel.objects.select_related("wave", "commune", "parcel")
+            .defer("commune__geometry", "parcel__geometry")
+            .get(pk=row.pk)
+        )
+        return Response(
+            ControlPlanParcelSerializer(
+                row, context=self.get_serializer_context()
+            ).data,
+            status=status.HTTP_201_CREATED,
         )
 
     @action(methods=["get"], detail=False)
@@ -335,6 +401,8 @@ class ControlPlanParcelViewSet(ControlPlanViewSetMixin):
                 user=request.user,
                 request_scoped_user_group=self.scoped_user_group,
             )
+        elif section == ControlPlanParcelSection.PLANNED:
+            context["plan_objects"] = ControlPlanParcelService.plan_objects(page)
         return self.get_paginated_response(
             ControlPlanParcelSerializer(page, many=True, context=context).data
         )

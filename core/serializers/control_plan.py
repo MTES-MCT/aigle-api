@@ -129,6 +129,10 @@ class ControlPlanValidationResultSerializer(serializers.Serializer):
     skipped_parcels = serializers.ListField(child=serializers.DictField())
 
 
+class ControlPlanAddParcelInputSerializer(serializers.Serializer):
+    parcel_uuid = serializers.UUIDField()
+
+
 class ControlPlanCreateSerializer(serializers.Serializer):
     user_group_uuid = serializers.UUIDField()
     # « Plan de contrôle <year> » when left out
@@ -238,8 +242,9 @@ class ControlPlanParcelSerializer(serializers.ModelSerializer):
     follow_up_status = serializers.SerializerMethodField()
     # proposed because a parcel ranked before it was excluded
     from_waiting_list = serializers.SerializerMethodField()
-    # its objects to treat as they are now, on the draft's sections only (else empty):
-    # [{uuid, detection_uuid, object_type: {uuid, name, color}, validation_status, is_new, geometry}]
+    # its objects as they are now, on the draft's sections (those to treat) and the
+    # planned one (those the plan set « À contrôler »), else empty: [{uuid, detection_uuid,
+    # object_type: {uuid, name, color}, validation_status, control_status, is_new, geometry}]
     objects = serializers.SerializerMethodField()
 
     def get_commune(self, obj: ControlPlanParcel):
@@ -277,6 +282,8 @@ class ControlPlanParcelSerializer(serializers.ModelSerializer):
         )
 
     def get_objects(self, obj: ControlPlanParcel):
+        if "plan_objects" in self.context:
+            return self.context["plan_objects"].get(obj.id, [])
         return self.context.get("live_objects", {}).get(obj.parcel_id, [])
 
 

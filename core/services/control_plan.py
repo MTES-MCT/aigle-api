@@ -26,6 +26,7 @@ from core.constants.control_plan import (
     PLANNABLE_CONTROL_STATUSES,
     PROPOSAL_STATEMENT_TIMEOUT_MS,
     ControlPlanFollowUpStatus,
+    ControlPlanObjectState,
     ControlPlanParcelSection,
     ControlPlanSort,
 )
@@ -44,6 +45,7 @@ from core.models.detection_data import (
     DetectionData,
     DetectionValidationStatus,
 )
+from core.models.detection_object import DetectionObject
 from core.models.geo_commune import GeoCommune
 from core.models.geo_epci import GeoEpci
 from core.models.geo_zone import GeoZone, GeoZoneType
@@ -92,6 +94,11 @@ DETECTION_DATA_SWITCHED_FIELDS = [
 CLOSED_PLAN_MESSAGE = "Ce plan de contrôle est clôturé"
 NOT_A_DRAFT_MESSAGE = "Cette vague a déjà été validée"
 DROPPED_DRAFT_MESSAGE = "Cette proposition a été abandonnée entre-temps"
+PLAN_IN_PREPARATION_MESSAGE = "Ce plan de contrôle est en préparation : une parcelle s'y ajoute une fois le plan validé"
+ALREADY_PLANNED_MESSAGE = "Cette parcelle est déjà dans le plan de contrôle"
+NOTHING_TO_CONTROL_MESSAGE = (
+    "Aucun objet de cette parcelle ne peut passer « À contrôler »"
+)
 
 OUT_OF_PLAN_ORIGINS_ORDER = {
     "CLOSED_PLAN": 0,
@@ -256,6 +263,52 @@ def resolve_criteria(
     )
 
 
+def _zone_groups_of(user_group: UserGroup) -> List[List[int]]:
+    """The group's zones à enjeux grouped as the map layers are: one per category, an
+    uncategorized zone alone."""
+    zone_groups: Dict[str, List[int]] = {}
+    for zone_id, category_id in (
+        group_zones(user_group)
+        .order_by("name", "id")
+        .values_list("id", "geo_custom_zone_category_id")
+    ):
+        key = f"category-{category_id}" if category_id else f"zone-{zone_id}"
+        zone_groups.setdefault(key, []).append(zone_id)
+    return list(zone_groups.values())
+
+
+def manual_criteria(
+    user: User,
+    request_scoped_user_group: Optional[UserGroup],
+    user_group: UserGroup,
+) -> EligibilityCriteria:
+    """A parcel an agent adds by hand: its objects to treat, as the default criteria of a
+    wave see them, but in or out of the zones à enjeux and whatever the parcel holds (an
+    official report, an authorization): the agent picked it."""
+    return EligibilityCriteria(
+        commune_ids=None,
+        object_type_uuids=[
+            str(object_type.uuid)
+            for object_type, _ in plan_object_types(
+                user, request_scoped_user_group, user_group
+            )
+        ],
+        score_min=DEFAULT_SCORE_MIN,
+        validation_statuses=[
+            DetectionValidationStatus.DETECTED_NOT_VERIFIED,
+            DetectionValidationStatus.SUSPECT,
+            DetectionValidationStatus.ILLEGAL,
+        ],
+        include_prescribed=False,
+        zone_groups=_zone_groups_of(user_group),
+        exclude_authorized_parcels=False,
+        exclude_official_report_parcels=False,
+        min_objects_count=1,
+        sort=DEFAULT_SORT,
+        zones_required=False,
+    )
+
+
 # ----------------------------------------------------------------------- proposal
 
 
@@ -311,7 +364,7 @@ def _collect_candidates(
     user: User,
     user_group: UserGroup,
     criteria: EligibilityCriteria,
-    control_plan: ControlPlan,
+    control_plan: Optional[ControlPlan],
     parcel_ids: Optional[List[int]] = None,
     ranked_draft_id: Optional[int] = None,
 ) -> Dict[int, _ParcelCandidate]:
@@ -410,6 +463,21 @@ def _collect_candidates(
         if parcel_id not in excluded
         and len(candidate.objects) >= criteria.min_objects_count
     }
+
+
+def _manual_candidate(
+    user: User,
+    request_scoped_user_group: Optional[UserGroup],
+    user_group: UserGroup,
+    parcel_id: int,
+) -> Tuple[Optional[_ParcelCandidate], EligibilityCriteria]:
+    """The parcel's objects an agent adding it by hand would put « À contrôler ». The
+    exclusions and removals of the plan do not stop it: the agent asks for it."""
+    criteria = manual_criteria(user, request_scoped_user_group, user_group)
+    candidates = _collect_candidates(
+        user, user_group, criteria, control_plan=None, parcel_ids=[parcel_id]
+    )
+    return candidates.get(parcel_id), criteria
 
 
 def _set_prescription_dates(prescriptible) -> None:
@@ -614,6 +682,22 @@ def _apply_candidate(
     row.summary = _summary(candidate, object_types, zone_group_names)
 
 
+def _serialize_object(detection: Detection) -> dict:
+    """An object of a plan's parcel drawn as the map draws it, with its control status."""
+    object_type = detection.detection_object.object_type
+    return {
+        "uuid": str(detection.detection_object.uuid),
+        "detection_uuid": str(detection.uuid),
+        "object_type": {
+            "uuid": str(object_type.uuid),
+            "name": object_type.name,
+            "color": object_type.color,
+        },
+        "control_status": detection.detection_data.detection_control_status,
+        "geometry": json.loads(detection.geometry.geojson),
+    }
+
+
 # Every write locks in the same order, plan then wave then rows, so two of them never
 # deadlock: one plan lock serializes all the writes of a plan.
 
@@ -670,6 +754,97 @@ def _lock_draft_wave(wave_id: int) -> ControlPlanWave:
         raise Conflict(NOT_A_DRAFT_MESSAGE)
     wave.control_plan = control_plan
     return wave
+
+
+def _lock_switchable(
+    candidates: Dict[int, _ParcelCandidate],
+    user: User,
+    request_scoped_user_group: Optional[UserGroup],
+) -> Dict[int, DetectionData]:
+    """The detection data of the candidates, locked then read again: an agent may have
+    controlled one of them meanwhile, or another group's plan taken it. The candidates
+    keep the objects the caller may switch « À contrôler » now."""
+    detection_data_ids = [
+        obj.detection_data_id
+        for candidate in candidates.values()
+        for obj in candidate.objects.values()
+    ]
+    detection_datas = {
+        detection_data.id: detection_data
+        for detection_data in DetectionData.objects.select_for_update()
+        .filter(id__in=detection_data_ids)
+        .order_by("id")
+    }
+    plannable_ids = [
+        detection_data_id
+        for detection_data_id, detection_data in detection_datas.items()
+        if detection_data.detection_control_status in PLANNABLE_CONTROL_STATUSES
+    ]
+    switchable_ids = set(
+        DetectionPermission(user=user, scoped_user_group=request_scoped_user_group)
+        .writable_detections(
+            Detection.objects.filter(detection_data_id__in=plannable_ids)
+        )
+        .values_list("detection_data_id", flat=True)
+    )
+
+    for candidate in candidates.values():
+        candidate.objects = {
+            object_id: obj
+            for object_id, obj in candidate.objects.items()
+            if obj.detection_data_id in switchable_ids
+        }
+    return detection_datas
+
+
+def _switch_objects(
+    row: ControlPlanParcel,
+    candidate: _ParcelCandidate,
+    detection_datas: Dict[int, DetectionData],
+    user: User,
+    now,
+) -> Tuple[List[ControlPlanParcelObject], List[DetectionData]]:
+    """The objects of a parcel the plan takes set « À contrôler »: the rows keeping what a
+    removal restores, and the detection data to write."""
+    plan_objects = []
+    detection_datas_to_update = []
+    for object_id, obj in candidate.objects.items():
+        detection_data = detection_datas[obj.detection_data_id]
+        previous = (
+            detection_data.detection_control_status,
+            detection_data.detection_validation_status,
+        )
+        plan_objects.append(
+            ControlPlanParcelObject(
+                control_plan_parcel=row,
+                detection_object_id=object_id,
+                previous_control_status=previous[0],
+                previous_validation_status=previous[1],
+            )
+        )
+        # « Non vérifié » turns « Suspect », « À contrôler » already or not
+        detection_data.set_detection_control_status(DetectionControlStatus.TO_CONTROL)
+        if previous == (
+            detection_data.detection_control_status,
+            detection_data.detection_validation_status,
+        ):
+            continue
+        detection_data.user_last_update = user
+        detection_data.updated_at = now
+        detection_datas_to_update.append(detection_data)
+
+    return plan_objects, detection_datas_to_update
+
+
+def _write_switched(detection_datas_to_update: List[DetectionData], user: User):
+    bulk_update_with_history(
+        detection_datas_to_update,
+        DetectionData,
+        DETECTION_DATA_SWITCHED_FIELDS,
+        batch_size=500,
+        default_user=user,
+        default_change_reason=CONTROL_PLAN_HISTORY_CHANGE_REASON,
+    )
 
 
 class ControlPlanWaveService:
@@ -965,32 +1140,8 @@ class ControlPlanWaveService:
                 parcel_ids=[row.parcel_id for row in selected if row.parcel_id],
             )
 
-            detection_data_ids = [
-                obj.detection_data_id
-                for candidate in candidates.values()
-                for obj in candidate.objects.values()
-            ]
-            # Locked, then read again: an agent may have controlled one of them meanwhile,
-            # or another group's plan taken it.
-            detection_datas = {
-                detection_data.id: detection_data
-                for detection_data in DetectionData.objects.select_for_update()
-                .filter(id__in=detection_data_ids)
-                .order_by("id")
-            }
-            plannable_ids = [
-                detection_data_id
-                for detection_data_id, detection_data in detection_datas.items()
-                if detection_data.detection_control_status in PLANNABLE_CONTROL_STATUSES
-            ]
-            switchable_ids = set(
-                DetectionPermission(
-                    user=user, scoped_user_group=request_scoped_user_group
-                )
-                .writable_detections(
-                    Detection.objects.filter(detection_data_id__in=plannable_ids)
-                )
-                .values_list("detection_data_id", flat=True)
+            detection_datas = _lock_switchable(
+                candidates, user, request_scoped_user_group
             )
 
             now = timezone.now()
@@ -1003,42 +1154,15 @@ class ControlPlanWaveService:
 
             for row in selected:
                 candidate = candidates.get(row.parcel_id)
-                if candidate is not None:
-                    candidate.objects = {
-                        object_id: obj
-                        for object_id, obj in candidate.objects.items()
-                        if obj.detection_data_id in switchable_ids
-                    }
                 if candidate is None or not candidate.objects:
                     skipped.append(row)
                     continue
 
-                for object_id, obj in candidate.objects.items():
-                    detection_data = detection_datas[obj.detection_data_id]
-                    previous = (
-                        detection_data.detection_control_status,
-                        detection_data.detection_validation_status,
-                    )
-                    plan_objects.append(
-                        ControlPlanParcelObject(
-                            control_plan_parcel=row,
-                            detection_object_id=object_id,
-                            previous_control_status=previous[0],
-                            previous_validation_status=previous[1],
-                        )
-                    )
-                    # « Non vérifié » turns « Suspect », « À contrôler » already or not
-                    detection_data.set_detection_control_status(
-                        DetectionControlStatus.TO_CONTROL
-                    )
-                    if previous == (
-                        detection_data.detection_control_status,
-                        detection_data.detection_validation_status,
-                    ):
-                        continue
-                    detection_data.user_last_update = user
-                    detection_data.updated_at = now
-                    detection_datas_to_update.append(detection_data)
+                row_objects, row_updates = _switch_objects(
+                    row, candidate, detection_datas, user, now
+                )
+                plan_objects += row_objects
+                detection_datas_to_update += row_updates
 
                 _apply_candidate(row, candidate, object_types, zone_group_names)
                 # the place in the validated list: the exclusions left holes in the ranking
@@ -1055,14 +1179,7 @@ class ControlPlanWaveService:
                     "Plus aucune parcelle de la proposition ne peut passer à contrôler : modifiez les critères pour la recalculer"
                 )
 
-            bulk_update_with_history(
-                detection_datas_to_update,
-                DetectionData,
-                DETECTION_DATA_SWITCHED_FIELDS,
-                batch_size=500,
-                default_user=user,
-                default_change_reason=CONTROL_PLAN_HISTORY_CHANGE_REASON,
-            )
+            _write_switched(detection_datas_to_update, user)
             ControlPlanParcel.objects.bulk_update(
                 planned,
                 [
@@ -1241,26 +1358,47 @@ class ControlPlanParcelService:
         live: Dict[int, List[dict]] = {}
         for detection in (
             Detection.objects.filter(detection_data_id__in=list(objects))
-            .select_related("detection_object__object_type")
+            .select_related("detection_object__object_type", "detection_data")
             .order_by("detection_object__object_type__name", "detection_object_id")
         ):
             parcel_id, obj = objects[detection.detection_data_id]
-            object_type = detection.detection_object.object_type
             live.setdefault(parcel_id, []).append(
                 {
-                    "uuid": obj.uuid,
-                    "detection_uuid": str(detection.uuid),
-                    "object_type": {
-                        "uuid": str(object_type.uuid),
-                        "name": object_type.name,
-                        "color": object_type.color,
-                    },
+                    **_serialize_object(detection),
                     "validation_status": obj.validation_status,
                     "is_new": obj.is_new,
-                    "geometry": json.loads(detection.geometry.geojson),
                 }
             )
         return live
+
+    @staticmethod
+    def plan_objects(rows: List[ControlPlanParcel]) -> Dict[int, List[dict]]:
+        """Per planned parcel (by row id), the objects the plan set « À contrôler », as
+        they are now: the follow-up shows the treated ones too."""
+        row_by_object = dict(
+            ControlPlanParcelObject.objects.filter(
+                control_plan_parcel__in=[row.id for row in rows]
+            ).values_list("detection_object_id", "control_plan_parcel_id")
+        )
+        if not row_by_object:
+            return {}
+
+        objects: Dict[int, List[dict]] = {}
+        for detection in (
+            current_detections()
+            .filter(detection_object_id__in=list(row_by_object))
+            .select_related("detection_object__object_type", "detection_data")
+            .annotate(is_new=is_new_object())
+            .order_by("detection_object__object_type__name", "detection_object_id")
+        ):
+            objects.setdefault(row_by_object[detection.detection_object_id], []).append(
+                {
+                    **_serialize_object(detection),
+                    "validation_status": detection.detection_data.detection_validation_status,
+                    "is_new": detection.is_new,
+                }
+            )
+        return objects
 
     @staticmethod
     def _lock_proposal_row(plan_parcel: ControlPlanParcel, message: str):
@@ -1459,6 +1597,103 @@ class ControlPlanParcelService:
             _invalidate_counts_on_commit()
 
         return plan_parcel
+
+    @staticmethod
+    def add(
+        control_plan: ControlPlan,
+        parcel: Parcel,
+        user: User,
+        request_scoped_user_group: Optional[UserGroup] = None,
+    ) -> ControlPlanParcel:
+        """An agent adds a parcel to the plan by hand, outside any wave: its objects to
+        treat turn « À contrôler » at once, as a validation sets them. The plan forgets
+        what it held of the parcel (a proposal of the draft, an exclusion, a removal)."""
+        with transaction.atomic():
+            control_plan = _lock_active_plan(control_plan.pk)
+            if not control_plan.waves.filter(
+                control_plan_wave_status=ControlPlanWaveStatus.VALIDATED
+            ).exists():
+                raise Conflict(PLAN_IN_PREPARATION_MESSAGE)
+            # as a validation: the group's plannings run one after the other
+            user_group = UserGroup.objects.select_for_update(no_key=True).get(
+                pk=control_plan.user_group_id
+            )
+            if not territory_communes(user_group).filter(id=parcel.commune_id).exists():
+                raise ValidationError(
+                    {
+                        "parcel_uuid": [
+                            "Cette parcelle n'est pas sur le territoire du groupe"
+                        ]
+                    }
+                )
+
+            existing = (
+                ControlPlanParcel.objects.select_for_update()
+                .filter(control_plan=control_plan, parcel=parcel)
+                .first()
+            )
+            if (
+                existing is not None
+                and existing.control_plan_parcel_status
+                == ControlPlanParcelStatus.PLANNED
+            ):
+                raise Conflict(ALREADY_PLANNED_MESSAGE)
+
+            candidate, criteria = _manual_candidate(
+                user, request_scoped_user_group, user_group, parcel.id
+            )
+            detection_datas = _lock_switchable(
+                {parcel.id: candidate} if candidate else {},
+                user,
+                request_scoped_user_group,
+            )
+            if candidate is None or not candidate.objects:
+                raise Conflict(NOTHING_TO_CONTROL_MESSAGE)
+
+            if existing is not None:
+                existing.delete()
+
+            now = timezone.now()
+            info = _parcel_infos([parcel.id])[parcel.id]
+            last_rank = ControlPlanParcel.objects.filter(
+                control_plan=control_plan,
+                wave__isnull=True,
+                control_plan_parcel_status__in=[
+                    ControlPlanParcelStatus.PLANNED,
+                    ControlPlanParcelStatus.REMOVED,
+                ],
+            ).aggregate(last_rank=Max("rank"))["last_rank"]
+            row = ControlPlanParcel(
+                control_plan=control_plan,
+                # no wave: added by hand, after the waves in the plan's order
+                wave=None,
+                parcel=parcel,
+                id_parcellaire=info.id_parcellaire,
+                prefix=info.prefix,
+                section=info.section,
+                num_parcel=info.num_parcel,
+                commune_id=info.commune_id,
+                control_plan_parcel_status=ControlPlanParcelStatus.PLANNED,
+                rank=(last_rank or 0) + 1,
+                status_changed_by=user,
+                status_changed_at=now,
+            )
+            _apply_candidate(
+                row,
+                candidate,
+                _object_types_of([candidate]),
+                _zone_group_names(criteria.zone_groups),
+            )
+            row.save()
+
+            plan_objects, detection_datas_to_update = _switch_objects(
+                row, candidate, detection_datas, user, now
+            )
+            _write_switched(detection_datas_to_update, user)
+            ControlPlanParcelObject.objects.bulk_create(plan_objects)
+            _invalidate_counts_on_commit()
+
+        return row
 
     @staticmethod
     def preview(plan_parcel: ControlPlanParcel, user: User) -> dict:
@@ -1709,6 +1944,116 @@ class ControlPlanService:
             }
             for user_group in user_groups
         ]
+
+    @staticmethod
+    def object_status(
+        permission: ControlPlanPermission, detection_object: DetectionObject
+    ) -> List[dict]:
+        """Where an object stands in the active plan of each group of the caller whose
+        territory holds it."""
+        commune_ids = [
+            commune_id
+            for commune_id in (
+                detection_object.commune_id,
+                detection_object.parcel.commune_id if detection_object.parcel else None,
+            )
+            if commune_id
+        ]
+        if not commune_ids:
+            return []
+
+        statuses = []
+        for user_group in permission.accessible_groups().order_by("name", "id"):
+            if not territory_communes(user_group).filter(id__in=commune_ids).exists():
+                continue
+
+            control_plan = ControlPlan.objects.filter(
+                user_group=user_group,
+                control_plan_status=ControlPlanStatus.ACTIVE,
+                deleted=False,
+            ).first()
+            can_edit = permission.can_edit(user_group)
+            state, plannable_objects_count = ControlPlanService._object_state(
+                permission, user_group, control_plan, detection_object, can_edit
+            )
+            statuses.append(
+                {
+                    "user_group": {
+                        "uuid": user_group.uuid,
+                        "name": user_group.name,
+                        "user_group_type": user_group.user_group_type,
+                    },
+                    "can_edit": can_edit,
+                    "control_plan": (
+                        {"uuid": control_plan.uuid, "name": control_plan.name}
+                        if control_plan
+                        else None
+                    ),
+                    "state": state,
+                    # what adding the parcel would set « À contrôler », when it can be
+                    "plannable_objects_count": plannable_objects_count,
+                }
+            )
+        return statuses
+
+    @staticmethod
+    def _object_state(
+        permission: ControlPlanPermission,
+        user_group: UserGroup,
+        control_plan: Optional[ControlPlan],
+        detection_object: DetectionObject,
+        can_edit: bool,
+    ) -> Tuple[str, Optional[int]]:
+        if control_plan is None:
+            return ControlPlanObjectState.NO_PLAN, None
+
+        planned = ControlPlanParcel.objects.filter(
+            control_plan=control_plan,
+            control_plan_parcel_status=ControlPlanParcelStatus.PLANNED,
+        )
+        if ControlPlanParcelObject.objects.filter(
+            control_plan_parcel__in=planned, detection_object=detection_object
+        ).exists():
+            return ControlPlanObjectState.OBJECT_IN_PLAN, None
+        if (
+            detection_object.parcel_id
+            and planned.filter(parcel_id=detection_object.parcel_id).exists()
+        ):
+            return ControlPlanObjectState.PARCEL_IN_PLAN, None
+        if not control_plan.waves.filter(
+            control_plan_wave_status=ControlPlanWaveStatus.VALIDATED
+        ).exists():
+            return ControlPlanObjectState.IN_PREPARATION, None
+        if detection_object.parcel_id is None:
+            return ControlPlanObjectState.NO_PARCEL, None
+
+        candidate, _ = _manual_candidate(
+            permission.user,
+            permission.scoped_user_group,
+            user_group,
+            detection_object.parcel_id,
+        )
+        detection_data_ids = (
+            [obj.detection_data_id for obj in candidate.objects.values()]
+            if candidate
+            else []
+        )
+        if detection_data_ids and can_edit:
+            # what the addition will switch: the objects the agent may edit
+            detection_data_ids = list(
+                DetectionPermission(
+                    user=permission.user,
+                    scoped_user_group=permission.scoped_user_group,
+                )
+                .writable_detections(
+                    Detection.objects.filter(detection_data_id__in=detection_data_ids)
+                )
+                .values_list("detection_data_id", flat=True)
+                .distinct()
+            )
+        if not detection_data_ids:
+            return ControlPlanObjectState.NOTHING_TO_CONTROL, None
+        return ControlPlanObjectState.ADDABLE, len(detection_data_ids)
 
     @staticmethod
     def prerequisites(
