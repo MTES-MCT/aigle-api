@@ -232,9 +232,10 @@ def square(x):
 
 
 class TypeChangeScenarioTestCase(BaseAPITestCase):
-    """Montpellier holds prescribable detections of 2024 in zones à enjeux, one of which
-    was another type in 2018; Béziers is covered without detection; Nîmes has no tile
-    set. Shared with the stored rates of the EPCIs and departments."""
+    """Montpellier holds detections of 2024 in zones à enjeux, two of which overlap another
+    type of 2024, one of the two being prescribable; Béziers is covered without
+    detection; Nîmes has no tile set. Shared with the stored rates of the EPCIs and
+    departments."""
 
     def setUp(self):
         super().setUp()
@@ -249,6 +250,7 @@ class TypeChangeScenarioTestCase(BaseAPITestCase):
         )
         self.pool = create_object_type(name="Piscine", prescription_duration_years=10)
         self.mobile_home = create_object_type(name="Mobil-home")
+        self.caravan = create_object_type(name="Caravane")
 
         self.old = self._tile_set("2018", datetime.date(2018, 6, 1))
         self.latest = self._tile_set("2024", datetime.date(2024, 6, 1))
@@ -288,31 +290,36 @@ class TypeChangeScenarioTestCase(BaseAPITestCase):
         )
 
     def _create_scenario(self):
-        # was a mobil-home in 2018 (80 % overlap): counted
+        # the « En zone à enjeux » / « dont l'un est prescriptible » cell of the report
+        # another type of the same year (80 % overlap), the prescribable one in the zone:
+        # counted
         self._detection(self.pool, 3.5, custom_zone=self.active_zone)
-        self._detection(self.mobile_home, 3.5002, tile_set=self.old)
-        # same type in 2018
-        self._detection(self.pool, 3.51, custom_zone=self.active_zone)
-        self._detection(self.pool, 3.51, tile_set=self.old)
-        # another type, but the same year
-        self._detection(self.hard, 3.52, custom_zone=self.active_zone)
-        self._detection(self.mobile_home, 3.52)
-        # another type in 2018, 20 % overlap: under the threshold
+        self._detection(self.mobile_home, 3.5002)
+        # the prescribable one outside the zone: counted
+        self._detection(self.mobile_home, 3.51, custom_zone=self.active_zone)
+        self._detection(self.hard, 3.51)
+        # the same type
+        self._detection(self.pool, 3.52, custom_zone=self.active_zone)
+        self._detection(self.pool, 3.52)
+        # another type, but an older year
         self._detection(self.hard, 3.53, custom_zone=self.active_zone)
-        self._detection(self.mobile_home, 3.5308, tile_set=self.old)
-        # not prescribable
-        self._detection(self.mobile_home, 3.54, custom_zone=self.active_zone)
-        self._detection(self.pool, 3.54, tile_set=self.old)
+        self._detection(self.mobile_home, 3.53, tile_set=self.old)
+        # another type, 20 % overlap: under the threshold
+        self._detection(self.hard, 3.54, custom_zone=self.active_zone)
+        self._detection(self.mobile_home, 3.5408)
+        # neither is prescribable
+        self._detection(self.mobile_home, 3.55, custom_zone=self.active_zone)
+        self._detection(self.caravan, 3.55)
         # outside any zone à enjeux, then in a deactivated one
-        self._detection(self.pool, 3.55)
-        self._detection(self.mobile_home, 3.55, tile_set=self.old)
-        self._detection(self.pool, 3.56, custom_zone=self.inactive_zone)
-        self._detection(self.mobile_home, 3.56, tile_set=self.old)
+        self._detection(self.pool, 3.56)
+        self._detection(self.mobile_home, 3.56)
+        self._detection(self.pool, 3.57, custom_zone=self.inactive_zone)
+        self._detection(self.mobile_home, 3.57)
         # on a deactivated tile set, newer than the latest year
         self._detection(
-            self.pool, 3.57, tile_set=self.deactivated, custom_zone=self.active_zone
+            self.pool, 3.58, tile_set=self.deactivated, custom_zone=self.active_zone
         )
-        self._detection(self.mobile_home, 3.57, tile_set=self.old)
+        self._detection(self.mobile_home, 3.58, tile_set=self.deactivated)
 
     def _rates(self, **params):
         response = self.client.get(self.url, params)
@@ -333,8 +340,8 @@ class GeoCommuneTypeChangeRatesTests(TypeChangeScenarioTestCase):
             {
                 "uuid": str(self.montpellier.uuid),
                 "year": 2024,
-                "detectionsCount": 4,
-                "typeChangingCount": 1,
+                "detectionsCount": 6,
+                "typeChangingCount": 2,
             },
         )
         # covered by the Hérault tile sets, without detection

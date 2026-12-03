@@ -84,8 +84,8 @@ class GeoCommuneViewSet(BaseViewSetMixin[GeoCommune]):
         permission_classes=[SuperAdminRolePermission],
     )
     def type_change_rates(self, request):
-        """Per commune of the filtered list: prescribable detections of its latest year
-        in zones à enjeux whose type differs from an older year's at the same place.
+        """Per commune of the filtered list: detections of its latest year in zones à
+        enjeux overlapping another type of that year, one of the two prescribable.
         `communes` is null above TYPE_CHANGE_RATES_MAX_COMMUNES."""
         queryset = self.filter_queryset(self.get_queryset())
         communes_count = queryset.count()

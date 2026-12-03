@@ -28,8 +28,8 @@ class Command(CommandRunTrackerMixin, BaseCommand):
         "of another object type, overall, one of the two being prescribable, and per "
         "prescribable object type (all detections, in zones à enjeux, outside them). "
         "Saved as the zone's report, replacing the previous one. Also stores, for each "
-        "commune of the zone, its prescribable detections in zones à enjeux whose type "
-        "changed since an older year (the admin lists of EPCIs and departments)"
+        "commune of the zone, its detections in zones à enjeux overlapping another type, "
+        "one of the two being prescribable (the admin lists of EPCIs and departments)"
     )
 
     def add_arguments(self, parser):

@@ -6,7 +6,7 @@ from core.services.detection_type_overlap import DetectionTypeOverlapService
 def stored_type_change_rates(queryset, commune_lookup: str) -> Response:
     """The « fausses superpositions » of the listed EPCIs or departments: the counts
     compute_detection_type_overlaps stored for their communes, added up. Only the
-    prescribable detections in a zone à enjeux count."""
+    detections in a zone à enjeux count."""
     collectivities = list(queryset.order_by().values_list("id", "uuid"))
     totals = DetectionTypeOverlapService.aggregate_type_changes(
         commune_lookup, [collectivity_id for collectivity_id, _ in collectivities]

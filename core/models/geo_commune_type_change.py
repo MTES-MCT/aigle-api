@@ -14,7 +14,8 @@ class GeoCommuneTypeChange(TimestampedModelMixin):
     )
     # latest year the detection ran on over the commune, None without any
     year = models.IntegerField(null=True)
-    # prescribable detections of that year in a zone à enjeux
+    # detections of that year in a zone à enjeux
     detections_count = models.IntegerField(default=0)
-    # of which overlapping a detection of another object type of an older year
+    # of which overlapping a detection of another object type of that year, one of the two
+    # being prescribable (the « En zone à enjeux » column of the overlap report)
     type_changing_count = models.IntegerField(default=0)

@@ -38,7 +38,7 @@ class StoredTypeChangeRatesTests(TypeChangeScenarioTestCase):
             stored,
             {
                 # the detections outside any zone à enjeux are left out
-                self.montpellier.id: (2024, 4, 1),
+                self.montpellier.id: (2024, 6, 2),
                 self.beziers.id: (2024, 0, 0),
             },
         )
@@ -60,8 +60,8 @@ class StoredTypeChangeRatesTests(TypeChangeScenarioTestCase):
                 "computedCommunesCount": 2,
                 "firstYear": 2024,
                 "lastYear": 2024,
-                "detectionsCount": 4,
-                "typeChangingCount": 1,
+                "detectionsCount": 6,
+                "typeChangingCount": 2,
             },
         )
         self.assertIsNotNone(herault["computedAt"])
@@ -69,7 +69,7 @@ class StoredTypeChangeRatesTests(TypeChangeScenarioTestCase):
         epci = self._rows(self.epci_url)[str(self.epci.uuid)]
         self.assertEqual(
             (epci["communesCount"], epci["detectionsCount"], epci["typeChangingCount"]),
-            (1, 4, 1),
+            (1, 6, 2),
         )
 
     def test_not_computed_yet(self):

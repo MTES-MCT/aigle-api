@@ -85,8 +85,9 @@ TYPE_OVERLAP_GROUPS_SQL = f"""
     GROUP BY 1, 2, 3
 """
 
-# Every detection of the communes' objects on their BACKGROUND tile sets, all years.
-# An older detection whose object sits in a neighbouring commune is left out.
+# The detections of the communes' objects on the BACKGROUND tile sets of each one's
+# latest year. An overlapping detection whose object sits in a commune outside the list
+# is left out.
 TYPE_CHANGE_TEMP_TABLE = "detection_type_change"
 
 CREATE_TYPE_CHANGE_TEMP_TABLE_SQL = f"""
@@ -94,24 +95,28 @@ CREATE_TYPE_CHANGE_TEMP_TABLE_SQL = f"""
     SELECT
         detection.geometry,
         ST_Area(detection.geometry) AS area,
-        detection.detection_object_id,
         detection_object.commune_id,
         detection_object.object_type_id,
-        EXTRACT(YEAR FROM tile_set.date)::int AS year
+        latest.year,
+        detection_object.object_type_id = ANY(%(object_type_ids)s::integer[])
+            AS prescribable,
+        {in_custom_zone_sql("detection_object.id")} AS in_custom_zone
     FROM core_detection detection
     JOIN core_detectionobject detection_object
         ON detection_object.id = detection.detection_object_id
     JOIN core_tileset tile_set ON tile_set.id = detection.tile_set_id
-    WHERE detection_object.commune_id = ANY(%(commune_ids)s)
-        AND detection.tile_set_id = ANY(%(tile_set_ids)s)
+    JOIN unnest(%(commune_ids)s::integer[], %(years)s::integer[])
+        AS latest(commune_id, year)
+        ON latest.commune_id = detection_object.commune_id
+        AND latest.year = EXTRACT(YEAR FROM tile_set.date)
+    WHERE detection.tile_set_id = ANY(%(tile_set_ids)s)
         AND NOT detection.deleted
         AND NOT detection_object.deleted
 """
 
-# Per commune: the prescribable detections of its latest year in zones à enjeux, and
-# those overlapping (same rule as above) a detection of another object type of an older
-# year. Such an object breaks the prescription chain: objects are linked across years
-# only when they share their type.
+# Per commune, as the « En zone à enjeux » column of the overlap report: the detections
+# of its latest year in a zone à enjeux, and those overlapping (same rule as above) a
+# detection of another object type of the same year, one of the two being prescribable.
 TYPE_CHANGE_COUNTS_SQL = f"""
     SELECT
         detection.commune_id,
@@ -119,20 +124,17 @@ TYPE_CHANGE_COUNTS_SQL = f"""
         COUNT(*) FILTER (
             WHERE EXISTS (
                 SELECT 1
-                FROM {TYPE_CHANGE_TEMP_TABLE} older
-                WHERE older.year < detection.year
-                    AND older.object_type_id <> detection.object_type_id
-                    AND ST_Intersects(older.geometry, detection.geometry)
-                    AND ST_Area(ST_Intersection(older.geometry, detection.geometry))
-                        >= %(threshold)s * LEAST(detection.area, older.area)
+                FROM {TYPE_CHANGE_TEMP_TABLE} other
+                WHERE other.year = detection.year
+                    AND other.object_type_id <> detection.object_type_id
+                    AND (detection.prescribable OR other.prescribable)
+                    AND ST_Intersects(other.geometry, detection.geometry)
+                    AND ST_Area(ST_Intersection(other.geometry, detection.geometry))
+                        >= %(threshold)s * LEAST(detection.area, other.area)
             )
         )
     FROM {TYPE_CHANGE_TEMP_TABLE} detection
-    JOIN unnest(%(commune_ids)s::integer[], %(years)s::integer[])
-        AS latest(commune_id, year)
-        ON latest.commune_id = detection.commune_id AND latest.year = detection.year
-    WHERE detection.object_type_id = ANY(%(object_type_ids)s)
-        AND {in_custom_zone_sql("detection.detection_object_id")}
+    WHERE detection.in_custom_zone
     GROUP BY detection.commune_id
 """
 
@@ -141,9 +143,10 @@ TYPE_CHANGE_COUNTS_SQL = f"""
 class CommuneTypeChangeCounts:
     # latest year of the BACKGROUND tile sets covering the commune, None without any
     year: Optional[int] = None
-    # prescribable detections of that year in zones à enjeux
+    # detections of that year in zones à enjeux
     detections_count: int = 0
-    # of which overlapping a detection of another object type of an older year
+    # of which overlapping a detection of another object type of that year, one of the
+    # two being prescribable
     type_changing_count: int = 0
 
 
@@ -319,7 +322,7 @@ class DetectionTypeOverlapService:
             object_type.id
             for object_type in DetectionTypeOverlapService.get_prescribable_object_types()
         ]
-        if not latest_years or not object_type_ids:
+        if not latest_years:
             return results
 
         params = {
