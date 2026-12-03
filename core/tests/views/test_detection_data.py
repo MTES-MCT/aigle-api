@@ -214,6 +214,94 @@ class DetectionBulkUpdateTests(BaseAPITestCase):
             )
 
 
+class DetectionBulkOfficialReportDateTests(BaseAPITestCase):
+    """« Date du PV » on POST detection/multiple/."""
+
+    URL = "/api/detection/multiple/"
+
+    def setUp(self):
+        super().setUp()
+        self.super_admin = create_super_admin(email="bulkpv@test.com")
+        tile_set = create_tile_set(name="Bulk PV 2024")
+        self.detections = [
+            create_detection(
+                detection_object=create_detection_object(),
+                tile_set=tile_set,
+                geometry=self.create_bbox_polygon(*bbox),
+                detection_data=create_detection_data(
+                    detection_control_status=DetectionControlStatus.NOT_CONTROLLED,
+                    detection_validation_status=DetectionValidationStatus.SUSPECT,
+                ),
+            )
+            for bbox in ((3.86, 43.60, 3.87, 43.61), (3.88, 43.62, 3.89, 43.63))
+        ]
+        self.authenticate_user(self.super_admin)
+
+    def _post(self, **fields):
+        return self.client.post(
+            self.URL,
+            {"uuids": [str(detection.uuid) for detection in self.detections], **fields},
+            format="json",
+        )
+
+    def _official_report_dates(self):
+        dates = []
+        for detection in self.detections:
+            detection.detection_data.refresh_from_db()
+            dates.append(detection.detection_data.official_report_date)
+        return dates
+
+    def test_sets_the_date_with_the_official_report_status(self):
+        response = self._post(
+            detectionControlStatus=DetectionControlStatus.OFFICIAL_REPORT_DRAWN_UP,
+            officialReportDate="2025-03-12",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            self._official_report_dates(), [datetime.date(2025, 3, 12)] * 2
+        )
+
+    def test_status_alone_keeps_an_existing_date(self):
+        data = self.detections[0].detection_data
+        data.official_report_date = datetime.date(2024, 1, 5)
+        data.save()
+
+        response = self._post(
+            detectionControlStatus=DetectionControlStatus.OFFICIAL_REPORT_DRAWN_UP,
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            self._official_report_dates(), [datetime.date(2024, 1, 5), None]
+        )
+
+    def test_date_without_the_official_report_status_is_refused(self):
+        for fields in (
+            {"officialReportDate": "2025-03-12"},
+            {
+                "detectionControlStatus": DetectionControlStatus.CONTROLLED_FIELD,
+                "officialReportDate": "2025-03-12",
+            },
+        ):
+            with self.subTest(fields=fields):
+                response = self._post(**fields)
+
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn("officialReportDate", response.json())
+                self.assertEqual(self._official_report_dates(), [None, None])
+
+    def test_unauthenticated_is_refused(self):
+        self.client.credentials()
+
+        response = self._post(
+            detectionControlStatus=DetectionControlStatus.OFFICIAL_REPORT_DRAWN_UP,
+            officialReportDate="2025-03-12",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+
 class DetectionDataPrescriptionTests(BaseAPITestCase):
     """Prescription transitions via PATCH detection-data/<uuid>/.
 

@@ -75,6 +75,9 @@ class DetectionBulkUpdateService:
             fields.append("detection_control_status")
         if update_data.get("detection_validation_status"):
             fields.append("detection_validation_status")
+        # left as it is when not sent, as the other fields
+        if update_data.get("official_report_date"):
+            fields.append("official_report_date")
         return fields
 
     def _get_columns_to_persist(self, fields_to_update: List[str]) -> List[str]:
