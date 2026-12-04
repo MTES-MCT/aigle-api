@@ -12,8 +12,6 @@ from pathlib import Path
 from core.utils.parsing import strtobool
 
 import logging  # noqa: F401
-import logging_loki  # noqa: F401
-from core.utils.logs import scaleway_logger  # noqa: F401
 
 from celery import Celery  # noqa: F401
 
@@ -40,7 +38,6 @@ DOMAIN = os.environ.get("DOMAIN")
 SITE_NAME = os.environ.get("SITE_NAME", "Aigle")
 
 INSTALLED_APPS = [
-    "django.contrib.admin",
     "django.contrib.auth",
     "django.contrib.contenttypes",
     "django.contrib.sessions",
@@ -198,9 +195,9 @@ REST_FRAMEWORK = {
         "djangorestframework_camel_case.render.CamelCaseBrowsableAPIRenderer",
     ),
     "DEFAULT_PARSER_CLASSES": (
-        "djangorestframework_camel_case.parser.CamelCaseFormParser",
-        "djangorestframework_camel_case.parser.CamelCaseMultiPartParser",
-        "djangorestframework_camel_case.parser.CamelCaseJSONParser",
+        "core.utils.parsers.CamelCaseFormParser",
+        "core.utils.parsers.CamelCaseMultiPartParser",
+        "core.utils.parsers.CamelCaseJSONParser",
     ),
     "DEFAULT_FILTER_BACKENDS": ["django_filters.rest_framework.DjangoFilterBackend"],
 }
@@ -273,7 +270,6 @@ CORS_EXPOSE_HEADERS = [
 LANGUAGE_CODE = "fr-FR"
 TIME_ZONE = "UTC"
 USE_I18N = True
-USE_L10N = True
 USE_TZ = True
 
 LOCALE_PATHS = [

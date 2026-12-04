@@ -63,8 +63,10 @@ class Command(CommandRunTrackerMixin, BaseCommand):
                 continue
 
             log_event(f"Inserting region: {insee_codes}")
-            geometry = GEOSGeometry(json.dumps(feature.__geo_interface__["geometry"]))
-            geometry.transform(2154, SRID)
+            # the OSM export is already in WGS84 (its .prj): no reprojection
+            geometry = GEOSGeometry(
+                json.dumps(feature.__geo_interface__["geometry"]), srid=SRID
+            )
 
             region = GeoRegion(
                 name=properties["nom"],

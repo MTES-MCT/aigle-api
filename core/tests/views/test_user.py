@@ -403,9 +403,9 @@ class UserPathValidationTests(BaseAPITestCase):
 
 
 class UserIsStaffPermissionTests(BaseAPITestCase):
-    """is_staff ("Utilisateur interne") opens the statistics, drops the user from the
-    DDTM activity counts and allows the Django admin login: only a SUPER_ADMIN may set
-    it. An ADMIN may still send the current value back (the form posts every field)."""
+    """is_staff ("Utilisateur interne") opens the statistics and drops the user from the
+    DDTM activity counts: only a SUPER_ADMIN may set it. An ADMIN may still send the
+    current value back (the form posts every field)."""
 
     def setUp(self):
         super().setUp()

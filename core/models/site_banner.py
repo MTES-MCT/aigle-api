@@ -49,6 +49,6 @@ class SiteBanner(TimestampedModelMixin, UuidModelMixin):
         indexes = UuidModelMixin.Meta.indexes + []
         constraints = [
             models.CheckConstraint(
-                check=Q(id=SITE_BANNER_ID), name="site_banner_single_row"
+                condition=Q(id=SITE_BANNER_ID), name="site_banner_single_row"
             ),
         ]

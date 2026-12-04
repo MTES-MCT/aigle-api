@@ -38,7 +38,7 @@ from core.tests.fixtures.users import (
 ISSUER = "https://auth.proconnect.test/api/v2"
 INTEGRATION_ISSUER = "https://fca.integ01.dev-agentconnect.fr/api/v2"
 CLIENT_ID = "aigle-client-id"
-REDIRECT_URI = "https://app.aigle.test/login/proconnect"
+REDIRECT_URI = "https://app.aigle.test/login/proconnect/callback"
 POST_LOGOUT_REDIRECT_URI = "https://app.aigle.test/login"
 CLIENT_SECRET = "aigle-client-secret-long-enough-for-hs256"
 
@@ -718,20 +718,10 @@ class SuperAdminPasswordRefusedTests(BaseAPITestCase):
             self.password_login(SUPER_ADMIN_EMAIL).status_code, status.HTTP_200_OK
         )
 
-    def django_admin_login(self):
-        self.client.post(
-            "/admin/login/?next=/admin/",
-            {"username": SUPER_ADMIN_EMAIL, "password": PASSWORD},
+    def test_the_django_admin_is_not_served(self):
+        self.assertEqual(
+            self.client.get("/admin/login/").status_code, status.HTTP_404_NOT_FOUND
         )
-        return self.client.session.get("_auth_user_id")
-
-    def test_super_admin_cannot_log_in_to_the_django_admin(self):
-        self.assertIsNone(self.django_admin_login())
-
-    @override_settings(PROCONNECT_CLIENT_SECRET="")
-    def test_django_admin_login_works_while_proconnect_is_not_configured(self):
-        """Témoin : le refus ci-dessus vient bien de l'obligation ProConnect."""
-        self.assertEqual(self.django_admin_login(), str(self.super_admin.pk))
 
 
 @override_settings(**PROCONNECT_SETTINGS)

@@ -104,7 +104,7 @@ During development, Django provides a browsable API at http://127.0.0.1:8000/. U
 Super admins must log in with [ProConnect](https://partenaires.proconnect.gouv.fr/docs/fournisseur-service) (OpenID Connect); nobody else can, and nothing changes for other users. A super admin is an account with the `SUPER_ADMIN` role **and** an email listed in `PROCONNECT_SUPER_ADMIN_EMAILS`: ProConnect needs both, and either one alone already blocks the password. The list lives in the server environment, not in the repository, which is public.
 
 Once ProConnect is configured, for those accounts:
-- the password is refused everywhere (`POST /auth/jwt/create/` and the Django admin login, through `core.utils.authentication.PasswordBackend`), with the same `INVALID_CREDENTIALS` as a wrong password;
+- the password is refused (`POST /auth/jwt/create/`, through `core.utils.authentication.PasswordBackend`), with the same `INVALID_CREDENTIALS` as a wrong password;
 - tokens not issued by ProConnect are refused (`401 proconnect_required`, access and refresh): the sessions opened with a password before the switch end on their next request.
 
 Flow: the login form loads `GET /auth/proconnect/` (SHA-256 hashes of the listed emails, empty while ProConnect is off; the addresses never reach the front) and, when the typed email matches, shows the ProConnect button instead of the password. The button calls `GET /auth/proconnect/authorize/` for the ProConnect URL and a signed `flow` (state and nonce, valid 10 minutes) kept in the tab's sessionStorage. ProConnect sends the browser back to the front (`/login/proconnect`), which posts `code`, `state` and `flow` to `POST /auth/proconnect/login/`. The API checks the state, exchanges the code, verifies the ID token (signature from the JWKS, issuer, audience, nonce) and the userinfo `sub`, then returns `access`/`refresh` tokens marked `login_method: proconnect` (kept across refreshes) and a `logoutUrl`. A logout from the menu goes through that URL to end the ProConnect session too.
@@ -113,7 +113,7 @@ Flow: the login form loads `GET /auth/proconnect/` (SHA-256 hashes of the listed
 |---|---|
 | `PROCONNECT_ISSUER` | `https://auth.agentconnect.gouv.fr/api/v2` (production) or `https://fca.integ01.dev-agentconnect.fr/api/v2` (integration) |
 | `PROCONNECT_CLIENT_ID`, `PROCONNECT_CLIENT_SECRET` | Credentials of the ProConnect service provider |
-| `PROCONNECT_REDIRECT_URI` | `https://<app domain>/login/proconnect` |
+| `PROCONNECT_REDIRECT_URI` | `https://<app domain>/login/proconnect/callback` |
 | `PROCONNECT_POST_LOGOUT_REDIRECT_URI` | `https://<app domain>/login` |
 | `PROCONNECT_SUPER_ADMIN_EMAILS` | The super admins, comma-separated (case is ignored) |
 | `PROCONNECT_ALLOW_INTEGRATION` | `false` by default, see below |

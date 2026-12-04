@@ -23,7 +23,7 @@ class Webinar(TimestampedModelMixin, UuidModelMixin, DeletableModelMixin):
         indexes = UuidModelMixin.Meta.indexes + []
         constraints = [
             models.CheckConstraint(
-                check=Q(start_time__isnull=True, end_time__isnull=True)
+                condition=Q(start_time__isnull=True, end_time__isnull=True)
                 | Q(start_time__isnull=False, end_time__gt=F("start_time")),
                 name="webinar_time_slot_valid",
             ),

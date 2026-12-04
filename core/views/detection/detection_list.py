@@ -588,8 +588,11 @@ def process_rows(results):
     for base_data, tile_sets, custom_zones in combined_data.values():
         result = [
             *base_data[:TILE_SETS_INDEX],
-            ", ".join(tile_sets),
-            ", ".join([custom_zone for custom_zone in custom_zones if custom_zone]),
+            # sorted: a set's order changes from one process to another
+            ", ".join(sorted(tile_sets)),
+            ", ".join(
+                sorted(custom_zone for custom_zone in custom_zones if custom_zone)
+            ),
             base_data[GEOMETRY_CENTER_INDEX].x,
             base_data[GEOMETRY_CENTER_INDEX].y,
         ]

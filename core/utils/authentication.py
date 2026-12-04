@@ -1,7 +1,7 @@
 """ProConnect obligatoire pour les super-administrateurs, dès qu'il est configuré.
 
-Deux portes à fermer : le mot de passe (POST /auth/jwt/create/, mais aussi la connexion
-de l'admin Django, qui passent toutes deux par authenticate()), et les jetons déjà émis
+Deux portes à fermer : le mot de passe (POST /auth/jwt/create/, via authenticate()), et
+les jetons déjà émis
 sans ProConnect, qui resteraient valables et se renouvelleraient indéfiniment. Le refresh
 est refusé de même dans core/serializers/auth.py.
 """

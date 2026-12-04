@@ -145,6 +145,21 @@ class ExternalAPITestViewTests(BaseAPITestCase):
         response2 = self.client.get(url)
         self.assertEqual(response2.status_code, status.HTTP_401_UNAUTHORIZED)
 
+    def test_key_hashed_before_api_key_3_still_works_and_is_rehashed(self):
+        # djangorestframework-api-key 2.x stored make_password(key); 3.x hashes with
+        # sha512 and upgrades an old hash the first time the key is used.
+        from django.contrib.auth.hashers import make_password
+
+        self.api_key_obj.hashed_key = make_password(self.api_key)
+        self.api_key_obj.save(update_fields=["hashed_key"])
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Api-Key {self.api_key}")
+        response = self.client.get(reverse("ExternalAPITestView"))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.api_key_obj.refresh_from_db()
+        self.assertTrue(self.api_key_obj.hashed_key.startswith("sha512$$"))
+
     def test_api_key_header_format_variations(self):
         url = reverse("ExternalAPITestView")
 

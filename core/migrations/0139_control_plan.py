@@ -289,7 +289,7 @@ class Migration(migrations.Migration):
         migrations.AddConstraint(
             model_name="controlplan",
             constraint=models.CheckConstraint(
-                check=models.Q(("end_date__gte", models.F("start_date"))),
+                condition=models.Q(("end_date__gte", models.F("start_date"))),
                 name="control_plan_end_after_start",
             ),
         ),

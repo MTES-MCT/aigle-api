@@ -49,7 +49,7 @@ class Migration(migrations.Migration):
         migrations.AddConstraint(
             model_name="sitebanner",
             constraint=models.CheckConstraint(
-                check=models.Q(("id", 1)), name="site_banner_single_row"
+                condition=models.Q(("id", 1)), name="site_banner_single_row"
             ),
         ),
     ]

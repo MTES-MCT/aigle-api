@@ -426,7 +426,8 @@ class UserPermission(
         for rights in matching_groups:
             user_group_rights.update(rights)
 
-        res = list(user_group_rights)
+        # in UserGroupRight's order, as the branches above: a set's order is random
+        res = [right for right in UserGroupRight if right in user_group_rights]
 
         if raise_if_has_no_right and raise_if_has_no_right not in res:
             raise PermissionDenied("Vous n'avez pas les droits pour éditer cette zone")

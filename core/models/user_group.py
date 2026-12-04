@@ -56,7 +56,7 @@ class UserGroup(TimestampedModelMixin, UuidModelMixin, DeletableModelMixin):
         indexes = UuidModelMixin.Meta.indexes + []
         constraints = [
             models.CheckConstraint(
-                check=models.Q(ArrayHasUniqueValues("feature_flags")),
+                condition=models.Q(ArrayHasUniqueValues("feature_flags")),
                 name="user_group_feature_flags_unique",
             ),
         ]

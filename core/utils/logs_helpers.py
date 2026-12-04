@@ -27,6 +27,9 @@ def log_api_call(
     duration_ms: Optional[str] = None,
     **kwargs,
 ):
+    # The path is client-controlled: escaped as Django does for its own request logs,
+    # or an encoded newline in the URL would forge a log line
+    endpoint = endpoint.encode("unicode_escape").decode("ascii")
     logger = get_app_logger()
     logger.info(
         f"API call: {method} {endpoint}",

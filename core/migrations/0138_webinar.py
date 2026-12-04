@@ -93,7 +93,7 @@ class Migration(migrations.Migration):
         migrations.AddConstraint(
             model_name="webinar",
             constraint=models.CheckConstraint(
-                check=models.Q(
+                condition=models.Q(
                     models.Q(("end_time__isnull", True), ("start_time__isnull", True)),
                     models.Q(
                         ("end_time__gt", models.F("start_time")),

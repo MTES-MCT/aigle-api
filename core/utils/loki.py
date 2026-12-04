@@ -7,9 +7,10 @@ import time
 from typing import List, Optional, Tuple
 
 import requests
-from logging_loki.emitter import BasicAuth, LokiEmitterV1
 
 _STOP = object()
+
+BasicAuth = Optional[Tuple[str, str]]
 
 
 class _TimeoutSession(requests.Session):
@@ -22,15 +23,43 @@ class _TimeoutSession(requests.Session):
         return super().request(*args, **kwargs)
 
 
-class _Emitter(LokiEmitterV1):
+class _Emitter:
+    """Loki push API (v1) client.
+
+    The labels are the ones python-logging-loki used to send (`severity`, `logger`),
+    so the Cockpit queries and dashboards keep working.
+    """
+
+    success_response_code = 204
+
     def __init__(self, url: str, tags: Optional[dict], auth: BasicAuth, timeout: float):
-        super().__init__(url, tags, auth)
-        self.session_class = lambda: _TimeoutSession(timeout)
+        self.url = url
+        self.tags = dict(tags or {})
+        self.auth = auth
+        self.timeout = timeout
+        self._session: Optional[requests.Session] = None
+
+    @property
+    def session(self) -> requests.Session:
+        if self._session is None:
+            self._session = _TimeoutSession(self.timeout)
+            self._session.auth = self.auth or None
+        return self._session
+
+    def close(self):
+        if self._session is not None:
+            self._session.close()
+            self._session = None
 
     def build_stream(self, record: logging.LogRecord, line: str) -> dict:
+        labels = {
+            **self.tags,
+            "severity": record.levelname.lower(),
+            "logger": record.name,
+        }
         # record.created, not the send time: records leave the queue later
         return {
-            "stream": self.build_tags(record),
+            "stream": labels,
             "values": [[str(int(record.created * 1e9)), line]],
         }
 
@@ -38,7 +67,7 @@ class _Emitter(LokiEmitterV1):
 class BackgroundLokiHandler(logging.Handler):
     """Pushes records to Loki from a background thread, in batches, with a timeout.
 
-    logging_loki.LokiHandler posts inside the caller with no timeout: during the
+    python-logging-loki's LokiHandler posted inside the caller with no timeout: during the
     Cockpit outage of 2026-11-24 every API request hung until gunicorn killed the
     worker. Here a request only enqueues; when Loki fails, records are dropped for
     `retry_after_seconds` instead of piling up.

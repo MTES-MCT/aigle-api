@@ -60,6 +60,7 @@ class BackgroundLokiHandlerTests(TestCase):
         self.assertTrue(_wait_for(lambda: received))
         self.assertEqual(received[0]["stream"]["job"], "django_api")
         self.assertEqual(received[0]["stream"]["severity"], "info")
+        self.assertEqual(received[0]["stream"]["logger"], "aigle")
         self.assertEqual(
             received[0]["values"][0], [str(int(record.created * 1e9)), "API call"]
         )

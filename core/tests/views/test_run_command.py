@@ -343,3 +343,29 @@ class RunCommandEndpointTests(BaseAPITestCase):
         self.assertEqual(result["arguments"]["kwargs"], {"--table-name": "inference"})
         self.assertIn("command_name", result)
         self.assertNotIn("commandName", result)
+
+
+class RunManagementCommandTaskTests(BaseAPITestCase):
+    def test_task_succeeds_and_stops_its_output_flusher(self):
+        # The flusher used to shadow Thread._stop with its Event: join() then raised
+        # a TypeError on Python 3.12 and every task ended in FAILURE.
+        from core.utils.tasks import run_management_command
+
+        command_run = CommandRun.objects.create(
+            command_name="test_cmd",
+            task_id="44444444-4444-4444-4444-444444444444",
+            status=CommandRunStatus.PENDING,
+        )
+
+        # close_old_connections() would drop the connection holding the test transaction
+        with patch("core.utils.tasks.close_old_connections"):
+            result = run_management_command.apply(
+                kwargs={
+                    "command_name": "test_cmd",
+                    "command_run_uuid": str(command_run.uuid),
+                    "command_kwargs": {"sleep_seconds": 0},
+                }
+            )
+
+        self.assertTrue(result.successful(), result.traceback)
+        self.assertEqual(result.result["status"], "success")

@@ -56,7 +56,7 @@ SECURE_HSTS_INCLUDE_SUBDOMAINS = True
 SECURE_HSTS_PRELOAD = True
 
 # ---------------------------------------------------------------------------
-# Cookies (Django admin / session / CSRF) — HTTPS-only, not JS-readable.
+# Cookies (session / CSRF) — HTTPS-only, not JS-readable.
 # ---------------------------------------------------------------------------
 SESSION_COOKIE_SECURE = True
 SESSION_COOKIE_HTTPONLY = True

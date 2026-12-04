@@ -1,0 +1,13 @@
+# secrets: the container gets its environment from docker compose (.env.compose)
+.env*
+venv/
+.venv/
+.git/
+.github/
+__pycache__/
+*.pyc
+.pytest_cache/
+htmlcov/
+staticfiles_test/
+db.sqlite3
+.impeccable/
