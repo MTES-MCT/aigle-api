@@ -1,6 +1,7 @@
 import datetime
 import uuid
 
+from django.contrib.gis.geos import Point
 from django.urls import reverse
 from rest_framework import status
 
@@ -11,7 +12,10 @@ from core.models.detection_data import (
     DetectionValidationStatus,
 )
 from core.tests.base import BaseAPITestCase
-from core.tests.fixtures.users import create_super_admin, create_regular_user
+from core.tests.fixtures.users import (
+    create_super_admin,
+    create_user_with_group,
+)
 from core.tests.fixtures.detection_data import (
     create_complete_detection_setup,
     create_detection,
@@ -30,12 +34,18 @@ class DetectionDataViewSetTests(BaseAPITestCase):
     def setUp(self):
         super().setUp()
         self.super_admin = create_super_admin(email="ddadmin@test.com")
-        self.regular = create_regular_user(email="dduser@test.com")
         self.geo_data = create_complete_geo_hierarchy()
         self.detection_setup = create_complete_detection_setup(
             commune=self.geo_data["communes"]["montpellier"],
         )
         self.detection_data = self.detection_setup["detection_data"]
+        # Les lectures suivent maintenant la portée géographique du groupe : un compte
+        # sans zone ne lit plus aucune donnée de détection.
+        self.regular, _, _ = create_user_with_group(
+            email="dduser@test.com",
+            group_name="Montpellier data group",
+            geo_zones=[self.geo_data["communes"]["montpellier"]],
+        )
 
     def test_list_authenticated(self):
         self.authenticate_user(self.regular)
@@ -97,6 +107,66 @@ class DetectionDataViewSetTests(BaseAPITestCase):
         )
 
 
+class DetectionDataScopeTests(BaseAPITestCase):
+    """Le queryset n'était pas borné : statuts de contrôle, dates de PV et références
+    d'autorisation de n'importe quelle détection du territoire étaient lisibles."""
+
+    def setUp(self):
+        super().setUp()
+        self.geo_data = create_complete_geo_hierarchy()
+        self.communes = self.geo_data["communes"]
+
+        self.montpellier_data = create_complete_detection_setup(
+            commune=self.communes["montpellier"],
+        )["detection_data"]
+        self.nimes_data = create_complete_detection_setup(
+            commune=self.communes["nimes"],
+        )["detection_data"]
+
+        self.user, _, _ = create_user_with_group(
+            email="dd-scope@test.com",
+            group_name="Montpellier dd group",
+            geo_zones=[self.communes["montpellier"]],
+        )
+        self.authenticate_user(self.user)
+
+    def test_list_excludes_data_outside_perimeter(self):
+        response = self.client.get(reverse("DetectionDataViewSet-list"))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        results = response.data
+        if isinstance(results, dict) and "results" in results:
+            results = results["results"]
+        uuids = [result["uuid"] for result in results]
+
+        self.assertIn(str(self.montpellier_data.uuid), uuids)
+        self.assertNotIn(str(self.nimes_data.uuid), uuids)
+
+    def test_retrieve_outside_perimeter_returns_404(self):
+        response = self.client.get(
+            reverse(
+                "DetectionDataViewSet-detail",
+                kwargs={"uuid": str(self.nimes_data.uuid)},
+            )
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_update_outside_perimeter_still_returns_403(self):
+        # Le filtrage ne couvre que les méthodes sûres : une écriture doit rendre le 403
+        # explicite du serializer, pas un 404 muet.
+        response = self.client.patch(
+            reverse(
+                "DetectionDataViewSet-detail",
+                kwargs={"uuid": str(self.nimes_data.uuid)},
+            ),
+            {"detectionControlStatus": DetectionControlStatus.CONTROLLED_FIELD},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+
 class DetectionBulkUpdateTests(BaseAPITestCase):
     """Bulk edit via DetectionBulkUpdateService.update_multiple_detections."""
 
@@ -142,6 +212,94 @@ class DetectionBulkUpdateTests(BaseAPITestCase):
                 detection.detection_data.detection_validation_status,
                 DetectionValidationStatus.SUSPECT,
             )
+
+
+class DetectionBulkOfficialReportDateTests(BaseAPITestCase):
+    """« Date du PV » on POST detection/multiple/."""
+
+    URL = "/api/detection/multiple/"
+
+    def setUp(self):
+        super().setUp()
+        self.super_admin = create_super_admin(email="bulkpv@test.com")
+        tile_set = create_tile_set(name="Bulk PV 2024")
+        self.detections = [
+            create_detection(
+                detection_object=create_detection_object(),
+                tile_set=tile_set,
+                geometry=self.create_bbox_polygon(*bbox),
+                detection_data=create_detection_data(
+                    detection_control_status=DetectionControlStatus.NOT_CONTROLLED,
+                    detection_validation_status=DetectionValidationStatus.SUSPECT,
+                ),
+            )
+            for bbox in ((3.86, 43.60, 3.87, 43.61), (3.88, 43.62, 3.89, 43.63))
+        ]
+        self.authenticate_user(self.super_admin)
+
+    def _post(self, **fields):
+        return self.client.post(
+            self.URL,
+            {"uuids": [str(detection.uuid) for detection in self.detections], **fields},
+            format="json",
+        )
+
+    def _official_report_dates(self):
+        dates = []
+        for detection in self.detections:
+            detection.detection_data.refresh_from_db()
+            dates.append(detection.detection_data.official_report_date)
+        return dates
+
+    def test_sets_the_date_with_the_official_report_status(self):
+        response = self._post(
+            detectionControlStatus=DetectionControlStatus.OFFICIAL_REPORT_DRAWN_UP,
+            officialReportDate="2025-03-12",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            self._official_report_dates(), [datetime.date(2025, 3, 12)] * 2
+        )
+
+    def test_status_alone_keeps_an_existing_date(self):
+        data = self.detections[0].detection_data
+        data.official_report_date = datetime.date(2024, 1, 5)
+        data.save()
+
+        response = self._post(
+            detectionControlStatus=DetectionControlStatus.OFFICIAL_REPORT_DRAWN_UP,
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            self._official_report_dates(), [datetime.date(2024, 1, 5), None]
+        )
+
+    def test_date_without_the_official_report_status_is_refused(self):
+        for fields in (
+            {"officialReportDate": "2025-03-12"},
+            {
+                "detectionControlStatus": DetectionControlStatus.CONTROLLED_FIELD,
+                "officialReportDate": "2025-03-12",
+            },
+        ):
+            with self.subTest(fields=fields):
+                response = self._post(**fields)
+
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn("officialReportDate", response.json())
+                self.assertEqual(self._official_report_dates(), [None, None])
+
+    def test_unauthenticated_is_refused(self):
+        self.client.credentials()
+
+        response = self._post(
+            detectionControlStatus=DetectionControlStatus.OFFICIAL_REPORT_DRAWN_UP,
+            officialReportDate="2025-03-12",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
 
 
 class DetectionDataPrescriptionTests(BaseAPITestCase):
@@ -278,3 +436,48 @@ class DetectionDataPrescriptionTests(BaseAPITestCase):
             created.detection_data.detection_validation_status,
             DetectionValidationStatus.SUSPECT,
         )
+
+
+class DetectionDataLegacyReadScopeTests(BaseAPITestCase):
+    """Même repli géométrique que DetectionObject, atteint ici par le préfixe
+    detection__detection_object__."""
+
+    def setUp(self):
+        super().setUp()
+        self.geo_data = create_complete_geo_hierarchy()
+
+        # (3.3, 43.5) est dans l'Hérault des fixtures, (4.36, 43.84) dans le Gard.
+        self.legacy_inside = create_detection_data()
+        create_detection(
+            detection_object=create_detection_object(
+                object_type=create_object_type(name="Cabane")
+            ),
+            geometry=Point(3.3, 43.5, srid=4326),
+            detection_data=self.legacy_inside,
+        )
+        self.legacy_outside = create_detection_data()
+        create_detection(
+            detection_object=create_detection_object(
+                object_type=create_object_type(name="Mobil-home")
+            ),
+            geometry=Point(4.36, 43.84, srid=4326),
+            detection_data=self.legacy_outside,
+        )
+
+        self.user, _, _ = create_user_with_group(
+            email="dd-legacy-herault@test.com",
+            group_name="DDTM 34 dd legacy",
+            geo_zones=[self.geo_data["departments"]["herault"]],
+        )
+        self.authenticate_user(self.user)
+
+    def test_list_keeps_legacy_inside_and_drops_legacy_outside(self):
+        response = self.client.get(reverse("DetectionDataViewSet-list"))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        results = response.data
+        if isinstance(results, dict) and "results" in results:
+            results = results["results"]
+        uuids = {result["uuid"] for result in results}
+        self.assertIn(str(self.legacy_inside.uuid), uuids)
+        self.assertNotIn(str(self.legacy_outside.uuid), uuids)

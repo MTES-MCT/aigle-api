@@ -4,7 +4,7 @@ from aigle.settings.base import DOMAIN
 from common.views.base import BaseViewSetMixin
 
 from django_filters import FilterSet, NumberFilter, ChoiceFilter, OrderingFilter
-from django.db.models import QuerySet, OuterRef, Subquery
+from django.db.models import QuerySet, OuterRef, Subquery, Q
 
 from core.constants.labels import (
     DETECTION_CONTROL_STATUSES_NAMES_MAP,
@@ -13,6 +13,7 @@ from core.constants.labels import (
     DETECTION_VALIDATION_STATUSES_NAMES_MAP,
 )
 from core.models.detection import Detection
+from core.models.geo_custom_zone import GeoCustomZoneStatus
 from django.http import JsonResponse
 from django.db.models import Prefetch
 from django.http import HttpResponse
@@ -37,6 +38,11 @@ from core.repository.detection import (
     RepoFilterInterfaceDrawn,
 )
 from core.repository.tile_set import DEFAULT_VALUES
+from core.services.control_plan_filter import (
+    CONTROL_PLAN_UUID_PARAM,
+    control_plan_q,
+    is_control_plan_filter_requested,
+)
 from core.serializers.detection import (
     DetectionListItemSerializer,
 )
@@ -186,6 +192,7 @@ class DetectionListFilter(FilterSet):
             "departmentsUuids",
             "regionsUuids",
             "parcelsUuids",
+            "controlPlan",
         ]
 
     objectTypesUuids = UuidInFilter(method="pass_")
@@ -209,6 +216,7 @@ class DetectionListFilter(FilterSet):
     regionsUuids = UuidInFilter(method="pass_")
 
     parcelsUuids = UuidInFilter(method="pass_")
+    controlPlan = ChoiceFilter(choices=BOOLEAN_CHOICES, method="pass_")
 
     ordering = OrderingFilter(
         fields=["score", "id", "parcel", "detectionControlStatus"],
@@ -302,6 +310,18 @@ class DetectionListFilter(FilterSet):
             filter_collectivities=collectivity_filter,
         )
         queryset = queryset.filter(detection_tilesets_filter)
+
+        if is_control_plan_filter_requested(self.data):
+            control_plan_filter = control_plan_q(
+                user=self.request.user,
+                scoped_user_group=user_permission.scoped_user_group,
+                detection_object_prefix="detection_object__",
+                detection_prefix="",
+                control_plan_uuid=self.data.get(CONTROL_PLAN_UUID_PARAM),
+            )
+            if control_plan_filter is not None:
+                queryset = queryset.filter(control_plan_filter)
+
         queryset = queryset.defer(
             "geometry",
             "tile__geometry",
@@ -364,6 +384,9 @@ class DetectionListViewSet(BaseViewSetMixin[Detection]):
             .values("tile_set_names")[:1]
         )
 
+        # Deactivated zones must not surface in the export. `default=[]` keeps the value
+        # a list (never NULL) for objects whose zones are all inactive, so process_rows'
+        # set(...) stays safe.
         custom_zones_subquery = (
             DetectionObject.objects.filter(id=OuterRef("detection_object__id"))
             .annotate(
@@ -373,6 +396,10 @@ class DetectionListViewSet(BaseViewSetMixin[Detection]):
                         "geo_custom_zones__name",
                     ),
                     distinct=True,
+                    filter=Q(
+                        geo_custom_zones__geo_custom_zone_status=GeoCustomZoneStatus.ACTIVE
+                    ),
+                    default=Value([]),
                 ),
             )
             .values("zone_names")[:1]
@@ -561,8 +588,11 @@ def process_rows(results):
     for base_data, tile_sets, custom_zones in combined_data.values():
         result = [
             *base_data[:TILE_SETS_INDEX],
-            ", ".join(tile_sets),
-            ", ".join([custom_zone for custom_zone in custom_zones if custom_zone]),
+            # sorted: a set's order changes from one process to another
+            ", ".join(sorted(tile_sets)),
+            ", ".join(
+                sorted(custom_zone for custom_zone in custom_zones if custom_zone)
+            ),
             base_data[GEOMETRY_CENTER_INDEX].x,
             base_data[GEOMETRY_CENTER_INDEX].y,
         ]

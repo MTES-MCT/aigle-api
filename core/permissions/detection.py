@@ -2,16 +2,17 @@ from typing import List, Optional
 
 from django.core.exceptions import PermissionDenied
 from django.db.models import Exists, OuterRef, Q, QuerySet
+from django.db.models.lookups import IsNull
 
-from core.constants.collectivity import COMMUNE_LOOKUP_BY_LEVEL
 from core.constants.detection import DETECTION_EDIT_PERMISSION_DENIED_MESSAGE
 from core.models.detection import Detection
 from core.models.detection_object import DetectionObject
 from core.models.geo_commune import GeoCommune
+from core.models.geo_zone import GeoZone
 from core.models.user import User
 from core.models.user_group import UserGroup, UserGroupRight
 from core.permissions.base import BasePermission
-from core.permissions.user import UserPermission
+from core.permissions.user import UserPermission, communes_reachable_from
 
 
 class DetectionPermission(
@@ -41,22 +42,82 @@ class DetectionPermission(
             scoped_user_group=resolve_scoped_user_group(request),
         )
 
+    @staticmethod
+    def _communes_from(zones: QuerySet) -> QuerySet[GeoCommune]:
+        """Communes reachable from `zones` — the same clauses as
+        DetectionRepository._filter_collectivities, anchored on GeoCommune."""
+        return communes_reachable_from(zones)
+
     def _writable_communes(self) -> QuerySet[GeoCommune]:
-        """Communes reachable from the zones the user holds WRITE on — the same clauses
-        as DetectionRepository._filter_collectivities, anchored on GeoCommune."""
-        zones = self.user_permission.accessible_geo_zones(UserGroupRight.WRITE)
+        """Communes reachable from the zones the user holds WRITE on."""
+        return self._communes_from(
+            self.user_permission.accessible_geo_zones(UserGroupRight.WRITE)
+        )
 
-        # Fail closed: with no writable zone every subquery is empty, so no commune
-        # matches — never all of them.
-        q = Q()
-        for level, lookup in COMMUNE_LOOKUP_BY_LEVEL.items():
-            q |= Q(
-                **{
-                    f"{lookup}__in": zones.filter(geo_zone_type=level).values("id"),
-                }
+    def get_readable_objects_q(self, prefix: str = "") -> Optional[Q]:
+        """Portée de LECTURE des objets de détection, ancrée sur le DetectionObject
+        atteint via `prefix`. None signifie aucune restriction (super-admin non
+        impersonné).
+
+        Même règle que les écritures, au droit près : la commune de l'objet doit être
+        atteignable depuis les zones de l'utilisateur, et les lignes héritées dont la
+        commune n'a jamais été résolue retombent sur la containment géométrique. Sans ce
+        repli, un objet éditable (validate_detection_object_edit_permission l'accepte)
+        deviendrait illisible, donc inatteignable depuis l'interface.
+
+        Le repli lit ici N'IMPORTE QUELLE détection de l'objet là où l'écriture ne juge
+        que la plus récente : c'est un sur-ensemble de ce qui est éditable, et il reste
+        borné aux zones de l'utilisateur.
+        """
+        if self.user_permission.is_unrestricted():
+            return None
+
+        # Ids matérialisés : ST_Covers ne porte ainsi que sur les zones de
+        # l'utilisateur, et non sur toutes celles dont la bbox contient la détection.
+        zone_ids = list(
+            self.user_permission.accessible_geo_zones()
+            .order_by()
+            .values_list("id", flat=True)
+            .distinct()
+        )
+        if not zone_ids:
+            return Q(**{f"{prefix}id__in": []})
+
+        zones = GeoZone.objects.filter(id__in=zone_ids)
+
+        # Corrélé ligne par ligne, avec la commune de l'objet parent référencée DANS
+        # l'EXISTS : sans cette référence, PostgreSQL en fait un sous-plan haché calculé
+        # sur toutes les détections héritées de France, même pour un retrieve (35 à 73 s
+        # mesurés sur un volume réaliste, contre ~1 ms ici).
+        legacy = Exists(
+            Detection.objects.filter(
+                IsNull(OuterRef(f"{prefix}commune"), True),
+                detection_object_id=OuterRef(f"{prefix}id"),
+            ).filter(Exists(zones.filter(geometry__covers=OuterRef("geometry"))))
+        )
+
+        return Q(**{f"{prefix}commune__in": self._communes_from(zones)}) | (
+            Q(**{f"{prefix}commune__isnull": True}) & legacy
+        )
+
+    def writable_detections(
+        self, detections: QuerySet[Detection]
+    ) -> QuerySet[Detection]:
+        """The detections among `detections` the user may edit."""
+        if self.user_permission.is_unrestricted():
+            return detections
+
+        # Legacy rows whose commune was never resolved fall back to containment of
+        # their OWN geometry: a single zone must contain it, so this is only ever
+        # applied per row — never to a geometry merging several detections.
+        legacy_q = Q(detection_object__commune__isnull=True) & Exists(
+            self.user_permission.accessible_geo_zones(UserGroupRight.WRITE).filter(
+                geometry__contains=OuterRef("geometry")
             )
-
-        return GeoCommune.objects.filter(q)
+        )
+        return detections.filter(
+            Q(detection_object__commune__in=self._writable_communes()) | legacy_q
+        )
 
     def validate_detections_edit_permission(self, detections: List[Detection]) -> None:
         """All or nothing: every detection of the selection must pass."""
@@ -65,22 +126,11 @@ class DetectionPermission(
 
         detection_ids = {detection.id for detection in detections}
         if detection_ids:
-            # Legacy rows whose commune was never resolved fall back to containment of
-            # their OWN geometry: a single zone must contain it, so this is only ever
-            # applied per row — never to a geometry merging several detections.
-            legacy_q = Q(detection_object__commune__isnull=True) & Exists(
-                self.user_permission.accessible_geo_zones(UserGroupRight.WRITE).filter(
-                    geometry__contains=OuterRef("geometry")
-                )
-            )
             # Ids, not counts: a join can duplicate rows and inflate a count into a pass.
             writable_ids = set(
-                Detection.objects.filter(id__in=detection_ids)
-                .filter(
-                    Q(detection_object__commune__in=self._writable_communes())
-                    | legacy_q
-                )
-                .values_list("id", flat=True)
+                self.writable_detections(
+                    Detection.objects.filter(id__in=detection_ids)
+                ).values_list("id", flat=True)
             )
             if not (detection_ids - writable_ids):
                 return

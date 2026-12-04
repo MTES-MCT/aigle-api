@@ -162,7 +162,9 @@ VALUE_PRIORITY_MAP = {
     "detection_source": {
         DetectionSource.INTERFACE_FORCED_VISIBLE: 0,
         DetectionSource.INTERFACE_DRAWN: 1,
-        DetectionSource.ANALYSIS: 2,
+        DetectionSource.BDTOPO: 2,
+        DetectionSource.OPEN_STREET_MAP: 3,
+        DetectionSource.ANALYSIS: 4,
     },
     "detection_control_status": {
         DetectionControlStatus.REHABILITATED: 0,

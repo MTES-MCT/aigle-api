@@ -49,7 +49,7 @@ class Migration(migrations.Migration):
         migrations.AddConstraint(
             model_name="usergroup",
             constraint=models.CheckConstraint(
-                check=models.Q(
+                condition=models.Q(
                     common.models.functions.ArrayHasUniqueValues("feature_flags")
                 ),
                 name="user_group_feature_flags_unique",

@@ -1,10 +1,15 @@
 from common.views.base import BaseViewSetMixin
 from django_filters import FilterSet, CharFilter
+from rest_framework.decorators import action
+from rest_framework.response import Response
+
+from core.constants.detection import TYPE_CHANGE_RATES_MAX_COMMUNES
+from core.services.detection_type_overlap import DetectionTypeOverlapService
+from core.utils.permissions import SuperAdminRolePermission
 
 from core.utils.filters import UuidInFilter
 from core.views.utils.collectivity_scope import scope_by_collectivity
-
-from django.db.models import Q
+from core.views.utils.collectivity_search import search_collectivities
 
 from core.models.geo_commune import GeoCommune
 from core.models.geo_zone import GeoZoneType
@@ -12,10 +17,6 @@ from core.serializers.geo_commune import (
     GeoCommuneDetailSerializer,
     GeoCommuneSerializer,
 )
-from django.db.models import Case, IntegerField, Value, When
-from django.db.models.functions import Length
-
-from core.utils.string import normalize
 
 
 class GeoCommuneFilter(FilterSet):
@@ -58,29 +59,8 @@ class GeoCommuneFilter(FilterSet):
         return self._scope_by_collectivity(queryset).filter(iso_code__in=codes)
 
     def search(self, queryset, name, value):
-        value_normalized = normalize(value)
-
-        queryset = self._scope_by_collectivity(queryset)
-
-        queryset = queryset.annotate(
-            match_score=Case(
-                When(name_normalized__iexact=value_normalized, then=Value(5)),
-                When(iso_code__iexact=value_normalized, then=Value(4)),
-                When(name_normalized__istartswith=value_normalized, then=Value(3)),
-                When(name_normalized__icontains=value_normalized, then=Value(2)),
-                When(iso_code__icontains=value_normalized, then=Value(1)),
-                default=Value(0),
-                output_field=IntegerField(),
-            )
-        )
-
-        return (
-            queryset.filter(
-                Q(name_normalized__icontains=value_normalized)
-                | Q(iso_code__icontains=value_normalized)
-            )
-            .order_by("-match_score", Length("name"))
-            .distinct()
+        return search_collectivities(
+            self._scope_by_collectivity(queryset), value, "iso_code"
         )
 
 
@@ -96,3 +76,44 @@ class GeoCommuneViewSet(BaseViewSetMixin[GeoCommune]):
     def get_queryset(self):
         queryset = GeoCommune.objects.order_by("iso_code")
         return queryset
+
+    @action(
+        methods=["get"],
+        detail=False,
+        url_path="type-change-rates",
+        permission_classes=[SuperAdminRolePermission],
+    )
+    def type_change_rates(self, request):
+        """Per commune of the filtered list: detections of its latest year in zones à
+        enjeux overlapping another type of that year, one of the two prescribable.
+        `communes` is null above TYPE_CHANGE_RATES_MAX_COMMUNES."""
+        queryset = self.filter_queryset(self.get_queryset())
+        communes_count = queryset.count()
+        if communes_count > TYPE_CHANGE_RATES_MAX_COMMUNES:
+            return Response(
+                {
+                    "communes_count": communes_count,
+                    "max_communes": TYPE_CHANGE_RATES_MAX_COMMUNES,
+                    "communes": None,
+                }
+            )
+
+        communes = list(queryset.order_by().values_list("id", "uuid"))
+        counts = DetectionTypeOverlapService.compute_commune_type_changes(
+            [commune_id for commune_id, _ in communes]
+        )
+        return Response(
+            {
+                "communes_count": communes_count,
+                "max_communes": TYPE_CHANGE_RATES_MAX_COMMUNES,
+                "communes": [
+                    {
+                        "uuid": commune_uuid,
+                        "year": counts[commune_id].year,
+                        "detections_count": counts[commune_id].detections_count,
+                        "type_changing_count": counts[commune_id].type_changing_count,
+                    }
+                    for commune_id, commune_uuid in communes
+                ],
+            }
+        )

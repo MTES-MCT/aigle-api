@@ -81,11 +81,11 @@ class _OutputFlusher(threading.Thread):
         self.buffer = buffer
         self.command_run_pk = command_run_pk
         self.interval = interval
-        self._stop = threading.Event()
+        self._stop_requested = threading.Event()
         self._last_flushed_len = -1
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_requested.set()
 
     def _flush_once(self) -> None:
         text = self.buffer.snapshot()
@@ -99,7 +99,7 @@ class _OutputFlusher(threading.Thread):
 
     def run(self) -> None:
         try:
-            while not self._stop.wait(self.interval):
+            while not self._stop_requested.wait(self.interval):
                 self._flush_once()
             self._flush_once()
         finally:

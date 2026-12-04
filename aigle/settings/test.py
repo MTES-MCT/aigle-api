@@ -10,7 +10,13 @@ ALLOWED_HOSTS = ["*"]
 # running server instead.
 REST_FRAMEWORK = {
     **REST_FRAMEWORK,
-    "DEFAULT_THROTTLE_RATES": {"anon": None, "user": None, "login": None},
+    "DEFAULT_THROTTLE_RATES": {
+        "anon": None,
+        "user": None,
+        "login": None,
+        "contact": None,
+        "site_banner_login": None,
+    },
 }
 
 DATABASES = {
@@ -89,6 +95,9 @@ CACHES = {
 }
 
 EMAIL_BACKEND = "django.core.mail.backends.locmem.EmailBackend"
+# base.py lit DEFAULT_FROM_EMAIL de l'environnement, absent en CI : le courriel de
+# réinitialisation djoser partirait alors sans expéditeur.
+DEFAULT_FROM_EMAIL = "aigle@test.local"
 
 STATIC_ROOT = os.path.join(BASE_DIR, "staticfiles_test")
 MEDIA_ROOT = os.path.join(BASE_DIR, "media_test")

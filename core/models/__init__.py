@@ -20,11 +20,26 @@ from .tile_set import TileSet, TileSetStatus, TileSetScheme, TileSetType
 
 from .user_group import UserGroup, UserUserGroup
 from .path_validation_progress import PathValidationProgress
+from .webinar import Webinar
+from .site_banner import SiteBanner, SiteBannerType
 
 from .parcel import Parcel
+
+from .control_plan import (
+    ControlPlan,
+    ControlPlanParcel,
+    ControlPlanParcelObject,
+    ControlPlanWave,
+)
 
 from .analytic_log import AnalyticLog
 
 from .command_run import CommandRun
+
+from .detection_type_overlap_report import (
+    DetectionTypeOverlapReport,
+    DetectionTypeOverlapReportObjectType,
+)
+from .geo_commune_type_change import GeoCommuneTypeChange
 
 from .user_action_log import UserActionLog, UserActionLogAction

@@ -1,3 +1,5 @@
+from uuid import UUID
+
 from django.core.exceptions import BadRequest
 from django.utils.dateparse import parse_date
 from rest_framework.decorators import api_view, permission_classes
@@ -19,7 +21,10 @@ BATCHES_URL = "data-deployment/batches/"
 ZAE_URL = "data-deployment/zae/"
 RUN_URL = "data-deployment/<int:geozone_id>/run/"
 BATCH_RUN_URL = "data-deployment/<int:geozone_id>/batch/<int:batch_id>/run/"
+BATCH_RUN_ON_GEOZONE_URL = "data-deployment/batch/<int:batch_id>/run/"
 ZAE_RUN_URL = "data-deployment/<int:geozone_id>/zae/<int:zae_id>/run/"
+PLANS_URL = "data-deployment/plans/"
+PLAN_RUN_URL = "data-deployment/plan/<int:plan_id>/run/"
 
 
 def _department_code_by_geozone(geozone_ids):
@@ -71,6 +76,13 @@ def _parse_int(value):
         return None
 
 
+def _parse_uuid(value):
+    try:
+        return UUID(str(value))
+    except ValueError:
+        return None
+
+
 def _parse_id_list(value):
     """Absent / non-list -> None = deploy all. A JSON list -> its parseable ints (an
     empty list stays [] = deploy none). The parser camelizes, so the body's `batchIds`
@@ -114,6 +126,7 @@ def _paginated(count, results):
 def _serialize_batch(batch, deploy_status):
     return {
         "id": batch["id"],
+        "run_id": batch["run_id"],
         "name": batch["batch_name"],
         "created_at": batch["created_at"],
         "tiles_url": batch_tiles_url_to_xyz(batch["batch_tiles_url"]),
@@ -159,6 +172,119 @@ def _serialize_zae(zae, deployed_zae_layers):
     }
 
 
+def _plan_deploy_status(batch_statuses):
+    """A plan's status, from its batches': NO_BATCH (runs not computed yet), else
+    DEPLOYMENT_RUNNING as soon as one is, DEPLOYED / NOT_DEPLOYED when all of them are,
+    PARTIALLY_DEPLOYED in between."""
+    statuses = set(batch_statuses)
+    if not statuses:
+        return "NO_BATCH"
+    if "DEPLOYMENT_RUNNING" in statuses:
+        return "DEPLOYMENT_RUNNING"
+    if len(statuses) == 1:
+        return statuses.pop()
+    return "PARTIALLY_DEPLOYED"
+
+
+def _serialize_plan_run(run):
+    return {
+        "id": run["id"],
+        "name": run["run_name"],
+        "type": run["run_type"],
+        "status": run["status"],
+        "year": run["src_image_year"],
+        "created_at": run["created_at"],
+    }
+
+
+@api_view(["GET"])
+@permission_classes([SuperAdminRolePermission])
+def plans_endpoint(request):
+    """Plans (detections.plan, one per collectivity to process), searchable on ids,
+    codes and names (see DetectionsSchemaService.get_plans). Each carries its runs, the
+    batches they produced and the zae layers of its department, to be deployed together
+    onto the plan's geozone (null when it isn't in the app: not deployable)."""
+    limit, offset = _pagination(request)
+    count, plans = DetectionsSchemaService.get_plans(
+        q=request.GET.get("q") or None, limit=limit, offset=offset
+    )
+    plan_ids = [plan["id"] for plan in plans]
+
+    runs = DetectionsSchemaService.get_runs_by_plan(plan_ids)
+    runs_by_plan = {}
+    for run in runs:
+        runs_by_plan.setdefault(run["plan_id"], []).append(run)
+
+    batches = DetectionsSchemaService.get_batches_by_plan(plan_ids)
+    deployment_by_batch = _deployment_status_by_batch([b["id"] for b in batches])
+    batches_by_plan = {}
+    for batch in batches:
+        batches_by_plan.setdefault(batch["plan_id"], []).append(batch)
+
+    geozone_id_by_plan = DataDeploymentService.resolve_plan_geozone_ids(plans, runs)
+    geozone_ids = [gid for gid in geozone_id_by_plan.values() if gid is not None]
+    geozones = {
+        row["id"]: row
+        for row in GeoZone.objects.filter(id__in=geozone_ids).values(
+            "id", "name", "geo_zone_type"
+        )
+    }
+    dept_codes = _department_code_by_geozone(geozone_ids)
+    dept_names = dict(
+        GeoDepartment.objects.filter(
+            insee_code__in=set(dept_codes.values())
+        ).values_list("insee_code", "name")
+    )
+
+    zae_by_dept = {}
+    for zae in DetectionsSchemaService.get_zae_layers(
+        list({code for code in dept_codes.values() if code})
+    ):
+        zae_by_dept.setdefault(zae["department_code"], []).append(zae)
+    deployed_zae_layers = _deployed_zae_layers(
+        [zae for zaes in zae_by_dept.values() for zae in zaes]
+    )
+
+    results = []
+    for plan in plans:
+        geozone_id = geozone_id_by_plan[plan["id"]]
+        geozone = geozones.get(geozone_id) or {}
+        dept_code = dept_codes.get(geozone_id)
+        plan_batches = [
+            _serialize_batch(batch, deployment_by_batch[batch["id"]])
+            for batch in batches_by_plan.get(plan["id"], [])
+        ]
+        results.append(
+            {
+                "uuid": str(plan["id"]),
+                "id": plan["id"],
+                "created_at": plan["created_at"],
+                "geozone_code": plan["geozone_insee_code"],
+                "status": plan["plan_status"],
+                "mode": plan["plan_mode"],
+                "type": plan["plan_type"],
+                "geozone_id": geozone_id,
+                "geozone_name": geozone.get("name"),
+                "geozone_type": geozone.get("geo_zone_type"),
+                "department_code": dept_code,
+                "department_name": dept_names.get(dept_code),
+                "runs": [
+                    _serialize_plan_run(run) for run in runs_by_plan.get(plan["id"], [])
+                ],
+                "batches": plan_batches,
+                "zae_layers": [
+                    _serialize_zae(zae, deployed_zae_layers)
+                    for zae in zae_by_dept.get(dept_code, [])
+                ],
+                "deploy_status": _plan_deploy_status(
+                    batch["deploy_status"] for batch in plan_batches
+                ),
+            }
+        )
+
+    return _paginated(count, results)
+
+
 @api_view(["GET"])
 @permission_classes([SuperAdminRolePermission])
 def endpoint(request):
@@ -200,6 +326,7 @@ def endpoint(request):
                 "uuid": str(geozone_id),
                 "geozone_name": names.get(geozone_id),
                 "created_at": geozone["created_at"],
+                "run_ids": geozone["run_ids"],
                 "batches": [
                     _serialize_batch(batch, deployment_by_batch[batch["id"]])
                     for batch in batches_by_geozone.get(geozone_id, [])
@@ -218,8 +345,8 @@ def endpoint(request):
 @permission_classes([SuperAdminRolePermission])
 def batches_endpoint(request):
     """Flat listing of every batch, searchable on batch name. Each row carries the
-    geozone of its run so it can be deployed straight from the list (a batch whose run
-    has no geozone has geozone_id null and isn't deployable)."""
+    geozone of its run so it can be deployed straight from the list (null when the run
+    has none, or one that doesn't exist here: the admin then picks the collectivity)."""
     limit, offset = _pagination(request)
     count, batches = DetectionsSchemaService.get_batches(
         q=request.GET.get("q") or None, limit=limit, offset=offset
@@ -236,7 +363,8 @@ def batches_endpoint(request):
         {
             **_serialize_batch(batch, deployment_by_batch[batch["id"]]),
             "uuid": str(batch["id"]),
-            "geozone_id": batch["geozone_id"],
+            # run.geozone_id is a bare id from the detections schema, it may match nothing
+            "geozone_id": batch["geozone_id"] if batch["geozone_id"] in names else None,
             "geozone_name": names.get(batch["geozone_id"]),
         }
         for batch in batches
@@ -326,6 +454,24 @@ def run_batch_endpoint(request, geozone_id, batch_id):
 
 @api_view(["POST"])
 @permission_classes([SuperAdminRolePermission])
+def run_batch_on_geozone_endpoint(request, batch_id):
+    """Deploy a single batch onto the collectivity given in the body (`geozoneUuid`)
+    instead of the geozone of its run: picked by the admin when the run has none, or to
+    override it."""
+    geozone_uuid = _parse_uuid(request.data.get("geozone_uuid"))
+    if geozone_uuid is None:
+        return Response({"detail": "A valid geozoneUuid is required"}, status=400)
+    try:
+        result = DataDeploymentService.run_batch_deployment_on_geozone(
+            geozone_uuid=geozone_uuid, batch_id=batch_id
+        )
+    except (ValueError, BadRequest) as error:
+        return Response({"detail": str(error)}, status=400)
+    return Response(result)
+
+
+@api_view(["POST"])
+@permission_classes([SuperAdminRolePermission])
 def run_zae_endpoint(request, geozone_id, zae_id):
     """Deploy a single zae layer (zone à enjeux) for an already-deployed geozone:
     import that source row as a GeoCustomZone. Optional body `overrideCustomZones`
@@ -335,6 +481,25 @@ def run_zae_endpoint(request, geozone_id, zae_id):
         result = DataDeploymentService.run_zae_deployment(
             geozone_id=geozone_id,
             zae_id=zae_id,
+            override_custom_zones=_parse_bool(
+                request.data.get("override_custom_zones")
+            ),
+        )
+    except (ValueError, BadRequest) as error:
+        return Response({"detail": str(error)}, status=400)
+    return Response(result)
+
+
+@api_view(["POST"])
+@permission_classes([SuperAdminRolePermission])
+def run_plan_endpoint(request, plan_id):
+    """Deploy a plan onto its geozone: like run_endpoint, with the batches of the plan's
+    runs only. Same optional body (`batchIds`, `zaeLayerIds`, `overrideCustomZones`)."""
+    try:
+        result = DataDeploymentService.run_plan_deployment(
+            plan_id=plan_id,
+            batch_ids=_parse_id_list(request.data.get("batch_ids")),
+            zae_layer_ids=_parse_id_list(request.data.get("zae_layer_ids")),
             override_custom_zones=_parse_bool(
                 request.data.get("override_custom_zones")
             ),

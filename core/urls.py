@@ -2,6 +2,9 @@ from core.views.detection import DetectionGeoViewSet
 from core.views.detection.detection_list import DetectionListViewSet
 from core.views.detection_data import DetectionDataViewSet
 from core.views.detection_object import DetectionObjectViewSet
+from core.views.detection_type_overlap_report import (
+    DetectionTypeOverlapReportViewSet,
+)
 from core.views.external_api import (
     ExternalAPITestView,
     ExternalAPIUpdateControlStatusView,
@@ -17,6 +20,7 @@ from core.views.object_type import ObjectTypeViewSet
 from core.views.object_type_category import ObjectTypeCategoryViewSet
 from core.views.parcel import ParcelViewSet
 from core.views.path_validation_progress import PathValidationProgressView
+from core.views.site_banner import SiteBannerLoginView, SiteBannerView
 from core.views.run_command import CommandAsyncViewSet
 from core.views.statistics.ddtm_activity import (
     StatisticsDdtmActivityGroupsActivityView,
@@ -30,8 +34,14 @@ from core.views.statistics.deployed_data import (
     StatisticsDeployedDataView,
 )
 from core.views.tile_set import TileSetViewSet
+from core.views.control_plan import (
+    ControlPlanParcelViewSet,
+    ControlPlanViewSet,
+    ControlPlanWaveViewSet,
+)
 from core.views.user import UserViewSet
 from core.views.user_action_log import UserActionLogViewSet
+from core.views.webinar import WebinarViewSet
 from rest_framework.routers import DefaultRouter
 from core.views.utils import urls as utils_urls
 from django.urls import path
@@ -73,9 +83,22 @@ router.register(
     "detection-object", DetectionObjectViewSet, basename="DetectionObjectViewSet"
 )
 router.register("detection-data", DetectionDataViewSet, basename="DetectionDataViewSet")
+router.register(
+    "detection-type-overlap-report",
+    DetectionTypeOverlapReportViewSet,
+    basename="DetectionTypeOverlapReportViewSet",
+)
 router.register("run-command", CommandAsyncViewSet, basename="CommandAsyncViewSet")
 router.register(
     "user-action-log", UserActionLogViewSet, basename="UserActionLogViewSet"
+)
+router.register("help-center/webinar", WebinarViewSet, basename="WebinarViewSet")
+router.register("control-plan", ControlPlanViewSet, basename="ControlPlanViewSet")
+router.register(
+    "control-plan-wave", ControlPlanWaveViewSet, basename="ControlPlanWaveViewSet"
+)
+router.register(
+    "control-plan-parcel", ControlPlanParcelViewSet, basename="ControlPlanParcelViewSet"
 )
 
 urlpatterns = router.urls
@@ -86,6 +109,12 @@ urlpatterns += [
         "help-center/path-validation/",
         PathValidationProgressView.as_view(),
         name="PathValidationProgressView",
+    ),
+    path("site-banner/", SiteBannerView.as_view(), name="SiteBannerView"),
+    path(
+        "site-banner/login/",
+        SiteBannerLoginView.as_view(),
+        name="SiteBannerLoginView",
     ),
     path("external/test/", ExternalAPITestView.as_view(), name="ExternalAPITestView"),
     path(

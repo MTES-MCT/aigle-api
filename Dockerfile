@@ -1,28 +1,22 @@
-# pull official base image
-FROM python:3.9.25-alpine3.22
+# Python version of the API servers (Ubuntu 24.04)
+FROM python:3.12-slim
 
-# setup environment variable  
-ENV DockerHOME=/home/app/webapp  
-
-# set work directory  
-RUN mkdir -p $DockerHOME  
-
-# where your code lives  
-WORKDIR $DockerHOME  
-
-# set environment variables  
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 
-# install dependencies  
-RUN pip install --upgrade pip  
+# GeoDjango loads the GDAL and GEOS libraries at runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends gdal-bin \
+    && rm -rf /var/lib/apt/lists/*
 
-# copy whole project to your docker home directory. 
-COPY . $DockerHOME  
-# run this command to install all dependencies  
-RUN pip install -r requirements.txt  
-# port where the Django app runs  
-EXPOSE 8000  
-# run migrations and start server  
+WORKDIR /home/app/webapp
+
+# dependencies first: this layer is reused as long as requirements.txt is unchanged
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY . .
+
+EXPOSE 8000
+
 CMD python manage.py migrate && python manage.py runserver 0.0.0.0:8000
-

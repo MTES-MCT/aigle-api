@@ -12,8 +12,6 @@ from pathlib import Path
 from core.utils.parsing import strtobool
 
 import logging  # noqa: F401
-import logging_loki  # noqa: F401
-from core.utils.logs import scaleway_logger  # noqa: F401
 
 from celery import Celery  # noqa: F401
 
@@ -40,7 +38,6 @@ DOMAIN = os.environ.get("DOMAIN")
 SITE_NAME = os.environ.get("SITE_NAME", "Aigle")
 
 INSTALLED_APPS = [
-    "django.contrib.admin",
     "django.contrib.auth",
     "django.contrib.contenttypes",
     "django.contrib.sessions",
@@ -53,6 +50,9 @@ INSTALLED_APPS = [
     "rest_framework_api_key",
     "core",
     "djoser",
+    # Tables de révocation des refresh tokens : sans cette app, ROTATE/BLACKLIST sont
+    # sans effet et aucun jeton volé ne peut être invalidé sans changer SECRET_KEY.
+    "rest_framework_simplejwt.token_blacklist",
     "django_filters",
     "simple_history",
 ]
@@ -71,10 +71,12 @@ DJOSER = {
     "SERIALIZERS": {
         "current_user": "core.serializers.user.UserSerializer",
     },
-    "PERMISSIONS": {
-        "user_create": ["djoser.permissions.CurrentUserOrAdmin"],
-    },
 }
+
+# Les envois partent pendant la requête, dans un worker gunicorn sync (il y en a 3).
+# Le plafond borne le temps qu'un SMTP dégradé peut immobiliser un worker ; le garder bas
+# est ce qui empêche quelques envois lents de saturer l'API.
+EMAIL_TIMEOUT = int(os.environ.get("EMAIL_TIMEOUT", "5"))
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
@@ -155,14 +157,21 @@ AUTH_PASSWORD_VALIDATORS = [
     },
 ]
 
+# Refusent le mot de passe et les jetons sans ProConnect aux super-administrateurs.
+AUTHENTICATION_BACKENDS = ["core.utils.authentication.PasswordBackend"]
+
 REST_FRAMEWORK = {
-    "DEFAULT_AUTHENTICATION_CLASSES": (
-        "rest_framework_simplejwt.authentication.JWTAuthentication",
-    ),
+    "DEFAULT_AUTHENTICATION_CLASSES": ("core.utils.authentication.JWTAuthentication",),
     # IsActiveAuthenticated (not bare IsAuthenticated) so DEACTIVATED accounts whose JWT
     # is still valid are locked out of every endpoint by default.
     "DEFAULT_PERMISSION_CLASSES": ["core.utils.permissions.IsActiveAuthenticated"],
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.LimitOffsetPagination",
+    # Sans cette valeur, DRF prend la chaîne X-Forwarded-For ENTIÈRE comme identité de
+    # throttling : l'incrémenter à chaque requête suffit à contourner toutes les limites,
+    # dont "login". Doit valoir le nombre EXACT de proxys de confiance devant gunicorn
+    # (1 = un seul nginx). Trop haut, l'identité redevient falsifiable ; trop bas, tous
+    # les clients partagent le seau du proxy et se throttlent mutuellement.
+    "NUM_PROXIES": int(os.environ.get("NUM_PROXIES", "1")),
     "DEFAULT_THROTTLE_CLASSES": [
         "rest_framework.throttling.AnonRateThrottle",
         "rest_framework.throttling.UserRateThrottle",
@@ -175,15 +184,20 @@ REST_FRAMEWORK = {
         "anon": os.environ.get("THROTTLE_ANON", "30/min"),
         "user": os.environ.get("THROTTLE_USER", "600/min"),
         "login": os.environ.get("THROTTLE_LOGIN", "5/min"),
+        # Formulaire de contact public : chaque appel déclenche un envoi SMTP synchrone,
+        # donc un plafond horaire bien plus bas que "anon" (qui est par minute).
+        "contact": os.environ.get("THROTTLE_CONTACT", "10/hour"),
+        # Bandeau de la page de connexion : appelé à chaque affichage du formulaire.
+        "site_banner_login": os.environ.get("THROTTLE_SITE_BANNER_LOGIN", "120/min"),
     },
     "DEFAULT_RENDERER_CLASSES": (
         "djangorestframework_camel_case.render.CamelCaseJSONRenderer",
         "djangorestframework_camel_case.render.CamelCaseBrowsableAPIRenderer",
     ),
     "DEFAULT_PARSER_CLASSES": (
-        "djangorestframework_camel_case.parser.CamelCaseFormParser",
-        "djangorestframework_camel_case.parser.CamelCaseMultiPartParser",
-        "djangorestframework_camel_case.parser.CamelCaseJSONParser",
+        "core.utils.parsers.CamelCaseFormParser",
+        "core.utils.parsers.CamelCaseMultiPartParser",
+        "core.utils.parsers.CamelCaseJSONParser",
     ),
     "DEFAULT_FILTER_BACKENDS": ["django_filters.rest_framework.DjangoFilterBackend"],
 }
@@ -200,8 +214,41 @@ SIMPLE_JWT = {
     "REFRESH_TOKEN_LIFETIME": timedelta(
         days=int(os.environ.get("REFRESH_TOKEN_LIFETIME_DAYS", "7"))
     ),
+    # Rotation + liste noire : /auth/jwt/refresh/ rend un refresh token neuf et invalide
+    # l'ancien. Un refresh volé n'est donc utilisable qu'une fois, et sa réutilisation
+    # après le rafraîchissement légitime du vrai titulaire échoue. C'est aussi ce qui
+    # donne du sens à /auth/jwt/logout/, qui met le jeton courant sur la liste noire :
+    # jusqu'ici changer le mot de passe ou désactiver un compte ne révoquait rien.
+    # Le front stocke déjà le `refresh` renvoyé (utils/api.ts), la rotation est donc
+    # transparente pour lui.
+    "TOKEN_REFRESH_SERIALIZER": "core.serializers.auth.TokenRefreshSerializer",
+    "ROTATE_REFRESH_TOKENS": True,
+    "BLACKLIST_AFTER_ROTATION": True,
     "UPDATE_LAST_LOGIN": True,
 }
+
+# ProConnect (OpenID Connect), obligatoire pour les super-administrateurs : inactif, et
+# le mot de passe accepté pour tous, tant qu'une des variables manque. Les deux URLs
+# pointent sur le front et doivent être déclarées à l'identique chez ProConnect. Voir la
+# section ProConnect du README.
+PROCONNECT_ISSUER = os.environ.get("PROCONNECT_ISSUER", "")
+PROCONNECT_CLIENT_ID = os.environ.get("PROCONNECT_CLIENT_ID", "")
+PROCONNECT_CLIENT_SECRET = os.environ.get("PROCONNECT_CLIENT_SECRET", "")
+PROCONNECT_REDIRECT_URI = os.environ.get("PROCONNECT_REDIRECT_URI", "")
+PROCONNECT_POST_LOGOUT_REDIRECT_URI = os.environ.get(
+    "PROCONNECT_POST_LOGOUT_REDIRECT_URI", ""
+)
+# Les super-administrateurs, séparés par des virgules. Hors du dépôt, qui est public.
+PROCONNECT_SUPER_ADMIN_EMAILS = [
+    email.strip().lower()
+    for email in os.environ.get("PROCONNECT_SUPER_ADMIN_EMAILS", "").split(",")
+    if email.strip()
+]
+# La plateforme d'intégration laisse créer un compte avec n'importe quelle adresse : hors
+# développement elle est refusée, sauf choix explicite pour une base sans vrais comptes.
+PROCONNECT_ALLOW_INTEGRATION = strtobool(
+    os.environ.get("PROCONNECT_ALLOW_INTEGRATION", "false")
+)
 
 CORS_ALLOW_HEADERS = [
     "accept",
@@ -223,7 +270,6 @@ CORS_EXPOSE_HEADERS = [
 LANGUAGE_CODE = "fr-FR"
 TIME_ZONE = "UTC"
 USE_I18N = True
-USE_L10N = True
 USE_TZ = True
 
 LOCALE_PATHS = [

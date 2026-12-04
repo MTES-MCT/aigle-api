@@ -1,11 +1,12 @@
 from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
+from uuid import UUID
 
 from django.db import IntegrityError, transaction
 from django.db.models import Q
 
 from core.models.geo_commune import GeoCommune
-from core.models.geo_custom_zone import GeoCustomZone, GeoCustomZoneStatus
+from core.models.geo_custom_zone import GeoCustomZone
 from core.models.geo_department import GeoDepartment
 from core.models.geo_epci import GeoEpci
 from core.models.geo_zone import GeoZone, GeoZoneType
@@ -64,13 +65,21 @@ def _queue_detection_imports(
     ]
 
 
+def _queue_overlap_report(geo_zone: GeoZone) -> Dict[str, str]:
+    """Queued after the imports it reads: the detections (merged, linked to their zones
+    à enjeux, tile set made visible by import_detections) and the zones à enjeux."""
+    return _run_command(
+        "compute_detection_type_overlaps", {"--geozone-uuid": str(geo_zone.uuid)}
+    )
+
+
 class DataDeploymentService:
     """Deploys a geozone's detections-schema data into the app.
 
     Two steps run inline (TileSets + UserGroup); the heavy imports are queued on
     the `sequential_commands` Celery queue, which has concurrency 1, so they run
     strictly in enqueue order — custom zones, tiles, parcels, detections (one per
-    batch), then sitadel.
+    batch), the detection type overlap report, then sitadel.
     """
 
     @staticmethod
@@ -90,6 +99,100 @@ class DataDeploymentService:
         if geo_zone is None:
             raise ValueError(f"Geozone {geozone_id} not found")
 
+        batches = DetectionsSchemaService.get_batches_by_geozone([geozone_id])
+        if batch_ids is not None:
+            wanted = set(batch_ids)
+            batches = [batch for batch in batches if batch["id"] in wanted]
+
+        return DataDeploymentService._deploy_geozone(
+            geo_zone, batches, zae_layer_ids, override_custom_zones
+        )
+
+    @staticmethod
+    def run_plan_deployment(
+        plan_id: int,
+        batch_ids: Optional[List[int]] = None,
+        zae_layer_ids: Optional[List[int]] = None,
+        override_custom_zones: bool = False,
+    ) -> Dict[str, Any]:
+        """Deploy a plan: same as run_deployment, onto the plan's geozone (see
+        resolve_plan_geozone_ids) with the batches of the plan's runs only. batch_ids
+        is intersected with them; zae layers are the geozone's department's."""
+        plan = DetectionsSchemaService.get_plan(plan_id)
+        if plan is None:
+            raise ValueError(f"Plan {plan_id} not found")
+
+        runs = DetectionsSchemaService.get_runs_by_plan([plan_id])
+        geozone_id = DataDeploymentService.resolve_plan_geozone_ids([plan], runs)[
+            plan_id
+        ]
+        if geozone_id is None:
+            raise ValueError(
+                f"Plan {plan_id}: no collectivity found for code "
+                f'"{plan["geozone_insee_code"]}"'
+            )
+        geo_zone = GeoZone.objects.get(id=geozone_id)
+
+        batches = DetectionsSchemaService.get_batches_by_plan([plan_id])
+        if batch_ids is not None:
+            wanted = set(batch_ids)
+            batches = [batch for batch in batches if batch["id"] in wanted]
+
+        return {
+            "plan_id": plan_id,
+            **DataDeploymentService._deploy_geozone(
+                geo_zone, batches, zae_layer_ids, override_custom_zones
+            ),
+        }
+
+    @staticmethod
+    def resolve_plan_geozone_ids(
+        plans: List[Dict[str, Any]], runs: List[Dict[str, Any]]
+    ) -> Dict[int, Optional[int]]:
+        """The app geozone of each plan: the geozone of its newest run when it exists
+        here (the one its batches are deployed through), else the geozone whose own code
+        is the plan's geozone_insee_code (commune iso / epci siren / department insee:
+        their lengths never collide), else None — e.g. a zone that only exists in the
+        detections schema (data_geozone), or a plan whose runs aren't created yet in an
+        environment the code isn't imported in."""
+        run_geozone_by_plan: Dict[int, int] = {}
+        for run in runs:  # newest first
+            if run["geozone_id"] is not None:
+                run_geozone_by_plan.setdefault(run["plan_id"], run["geozone_id"])
+        existing = set(
+            GeoZone.objects.filter(id__in=run_geozone_by_plan.values()).values_list(
+                "id", flat=True
+            )
+        )
+
+        codes = {plan["geozone_insee_code"] for plan in plans} - {None, ""}
+        geozone_id_by_code: Dict[str, int] = {}
+        for model, field in (
+            (GeoDepartment, "insee_code"),
+            (GeoEpci, "siren_code"),
+            (GeoCommune, "iso_code"),
+        ):
+            geozone_id_by_code.update(
+                model.objects.filter(**{f"{field}__in": codes}).values_list(field, "id")
+            )
+
+        resolved: Dict[int, Optional[int]] = {}
+        for plan in plans:
+            run_geozone_id = run_geozone_by_plan.get(plan["id"])
+            resolved[plan["id"]] = (
+                run_geozone_id
+                if run_geozone_id in existing
+                else geozone_id_by_code.get(plan["geozone_insee_code"])
+            )
+        return resolved
+
+    @staticmethod
+    def _deploy_geozone(
+        geo_zone: GeoZone,
+        batches: List[Dict[str, Any]],
+        zae_layer_ids: Optional[List[int]],
+        override_custom_zones: bool,
+    ) -> Dict[str, Any]:
         # department_code scopes the dept-wide import commands; geozone_code (the zone's
         # own unique insee/iso/siren code) disambiguates the globally-unique TileSet /
         # UserGroup names — commune names repeat across departments in France.
@@ -108,11 +211,6 @@ class DataDeploymentService:
             raise ValueError(
                 f'ObjectTypeCategory "{CABANISATION_CATEGORY_NAME}" not found'
             )
-
-        batches = DetectionsSchemaService.get_batches_by_geozone([geozone_id])
-        if batch_ids is not None:
-            wanted = set(batch_ids)
-            batches = [batch for batch in batches if batch["id"] in wanted]
 
         # Inline writes are atomic; commands are queued only after they commit, so a
         # rollback can't leave detached Celery tasks pointing at missing TileSets.
@@ -161,15 +259,13 @@ class DataDeploymentService:
     def run_batch_deployment(geozone_id: int, batch_id: int) -> Dict[str, Any]:
         """Deploy a single batch (a new imagery millesime) onto an already-deployed
         geozone: create the batch's TileSet, (re)create the geozone's tiles, queue its
-        detections import, then refresh sitadel for the department (building permits gain
-        new millesimes too). create_tile is idempotent, so re-running is safe. The other
+        detections import and the geozone's overlap report, then refresh sitadel for the
+        department (building permits gain new millesimes too). create_tile is idempotent, so re-running is safe. The other
         department-wide steps (custom zones, parcels, user group) are year-independent and
         already done by the initial geozone deploy."""
         geo_zone = GeoZone.objects.filter(id=geozone_id).first()
         if geo_zone is None:
             raise ValueError(f"Geozone {geozone_id} not found")
-
-        department_code, geozone_code = DataDeploymentService._resolve_codes(geo_zone)
 
         batch = next(
             (
@@ -181,6 +277,28 @@ class DataDeploymentService:
         )
         if batch is None:
             raise ValueError(f"Batch {batch_id} not found for geozone {geozone_id}")
+
+        return DataDeploymentService._deploy_batch(geo_zone, batch)
+
+    @staticmethod
+    def run_batch_deployment_on_geozone(
+        geozone_uuid: UUID, batch_id: int
+    ) -> Dict[str, Any]:
+        """Same as run_batch_deployment, onto a collectivity picked by the admin instead
+        of the geozone of the batch's run: when the run has none, or to override it."""
+        geo_zone = GeoZone.objects.filter(uuid=geozone_uuid).first()
+        if geo_zone is None:
+            raise ValueError(f"Geozone {geozone_uuid} not found")
+
+        batch = DetectionsSchemaService.get_deployment_batch(batch_id)
+        if batch is None:
+            raise ValueError(f"Batch {batch_id} not found")
+
+        return DataDeploymentService._deploy_batch(geo_zone, batch)
+
+    @staticmethod
+    def _deploy_batch(geo_zone: GeoZone, batch: Dict[str, Any]) -> Dict[str, Any]:
+        department_code, geozone_code = DataDeploymentService._resolve_codes(geo_zone)
 
         try:
             with transaction.atomic():
@@ -203,6 +321,7 @@ class DataDeploymentService:
             _run_command("create_tile", {"--geozone-uuid": str(geo_zone.uuid)})
         ]
         queued_commands += _queue_detection_imports(batch_tile_sets)
+        queued_commands.append(_queue_overlap_report(geo_zone))
         # --persist-data is mandatory: without it import_sitadel is a dry run.
         queued_commands.append(
             _run_command(
@@ -222,8 +341,9 @@ class DataDeploymentService:
         geozone_id: int, zae_id: int, override_custom_zones: bool = False
     ) -> Dict[str, Any]:
         """Deploy a single zae layer (zone à enjeux) for an already-deployed geozone:
-        import just that source row as a GeoCustomZone (import_custom_zones --ids). The
-        command resolves the department itself from the row's department_code.
+        import just that source row as a GeoCustomZone (import_custom_zones --ids), then
+        recompute the geozone's overlap report, whose zones à enjeux figures it changes.
+        The command resolves the department itself from the row's department_code.
 
         override_custom_zones replaces the custom zone the layer conflicts with (same
         source row, or same department/category pair) instead of failing the import's
@@ -252,7 +372,10 @@ class DataDeploymentService:
         return {
             "geozone_name": geo_zone.name,
             "zae_layer_name": zae["layer_name"],
-            "queued_commands": [_run_command("import_custom_zones", parameters)],
+            "queued_commands": [
+                _run_command("import_custom_zones", parameters),
+                _queue_overlap_report(geo_zone),
+            ],
         }
 
     @staticmethod
@@ -398,10 +521,8 @@ class DataDeploymentService:
         scope_ids.discard(None)  # communes without an epci
 
         user_group.geo_custom_zones.add(
-            *GeoCustomZone.objects.filter(
-                geo_zones__id__in=scope_ids,
-                geo_custom_zone_status=GeoCustomZoneStatus.ACTIVE,
-            )
+            *GeoCustomZone.objects.active()
+            .filter(geo_zones__id__in=scope_ids)
             .distinct()
             .values_list("id", flat=True)
         )
@@ -467,6 +588,7 @@ class DataDeploymentService:
             _run_command("import_parcels", {"--department-code": department_code})
         )
         queued += _queue_detection_imports(batch_tile_sets)
+        queued.append(_queue_overlap_report(geo_zone))
         # --persist-data is mandatory: without it import_sitadel is a dry run.
         queued.append(
             _run_command(

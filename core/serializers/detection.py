@@ -110,8 +110,19 @@ class DetectionMultipleInputSerializer(serializers.Serializer):
         required=False,
         choices=DetectionValidationStatus.choices,
     )
+    official_report_date = serializers.DateField(required=False, allow_null=True)
 
     def validate(self, data):
+        if data.get("official_report_date") and (
+            data.get("detection_control_status")
+            != DetectionControlStatus.OFFICIAL_REPORT_DRAWN_UP
+        ):
+            raise serializers.ValidationError(
+                {
+                    "official_report_date": "La date du PV ne peut être renseignée qu'avec le statut de contrôle « PV dressé »."
+                }
+            )
+
         if (
             not data.get("object_type_uuid")
             and not data.get("detection_control_status")

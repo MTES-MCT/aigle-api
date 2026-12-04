@@ -12,7 +12,7 @@ from django.core.management import call_command
 from django.db import IntegrityError, transaction
 
 from core.management.commands.import_detections import slippy_tile_xy
-from core.models.detection import Detection
+from core.models.detection import Detection, DetectionSource
 from core.models.tile import TILE_DEFAULT_ZOOM
 from core.models.tile_set import TileSet, TileSetStatus
 from core.tests.base import BaseTestCase
@@ -38,13 +38,14 @@ GEOMETRY = (
 CENTROID_LON, CENTROID_LAT = 3.88005, 43.61005
 
 
-def _inference_row(import_id):
+def _inference_row(import_id, **fields):
     return {
         "id": import_id,
         "score": 0.9,
         "address": None,
         "object_type": OBJECT_TYPE_NAME.lower(),
         "geometry": GEOMETRY,
+        **fields,
     }
 
 
@@ -145,4 +146,54 @@ class ImportDetectionsActivationTests(BaseTestCase):
 
         self.assertEqual(
             TileSet.objects.get(id=tile_set.id).tile_set_status, TileSetStatus.HIDDEN
+        )
+
+
+class ImportDetectionsSourceTests(BaseTestCase):
+    def setUp(self):
+        super().setUp()
+        create_object_type(name=OBJECT_TYPE_NAME)
+        tile_x, tile_y = slippy_tile_xy(CENTROID_LON, CENTROID_LAT, TILE_DEFAULT_ZOOM)
+        create_tile(x=tile_x, y=tile_y, z=TILE_DEFAULT_ZOOM)
+
+    def _imported_source(self, batch_id, **fields):
+        _run(
+            create_tile_set(name=f"ts-{batch_id}"),
+            batch_id,
+            [_inference_row(1, **fields)],
+        )
+        return Detection.objects.get(batch_id=batch_id).detection_source
+
+    def test_keeps_the_source_of_the_row(self):
+        for source in [DetectionSource.BDTOPO, DetectionSource.OPEN_STREET_MAP]:
+            with self.subTest(source=source):
+                self.assertEqual(
+                    self._imported_source(
+                        f"batch-{source.lower()}", detection_source=source.value
+                    ),
+                    source,
+                )
+
+    def test_a_row_without_source_comes_from_the_analysis(self):
+        for batch_id, fields in [
+            ("batch-no-source", {}),
+            ("batch-null-source", {"detection_source": None}),
+        ]:
+            with self.subTest(fields=fields):
+                self.assertEqual(
+                    self._imported_source(batch_id, **fields),
+                    DetectionSource.ANALYSIS,
+                )
+
+    def test_skips_a_row_with_an_unknown_source(self):
+        tile_set = create_tile_set(name="ts-unknown-source")
+
+        _run(
+            tile_set,
+            "batch-unknown-source",
+            [_inference_row(1, detection_source="CADASTRE")],
+        )
+
+        self.assertFalse(
+            Detection.objects.filter(batch_id="batch-unknown-source").exists()
         )

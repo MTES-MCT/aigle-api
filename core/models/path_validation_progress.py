@@ -23,14 +23,16 @@ class PathValidationProgress(models.Model):
     class Meta:
         constraints = [
             models.CheckConstraint(
-                check=Q(
+                condition=Q(
                     item_count__gte=1,
                     item_count__lte=PATH_VALIDATION_MAX_ITEM_COUNT,
                 ),
                 name="path_validation_progress_item_count_range",
             ),
             models.CheckConstraint(
-                check=Q(Exact(F("checked_items").bitrightshift(F("item_count")), 0)),
+                condition=Q(
+                    Exact(F("checked_items").bitrightshift(F("item_count")), 0)
+                ),
                 name="path_validation_progress_checked_items_in_range",
             ),
         ]

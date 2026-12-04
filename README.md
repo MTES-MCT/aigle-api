@@ -99,6 +99,37 @@ python manage.py create_super_admin --email myemail@email.com --password mypassw
 
 During development, Django provides a browsable API at http://127.0.0.1:8000/. Use an extension like [Requestly](https://chromewebstore.google.com/detail/requestly-intercept-modif/mdnleldcmiljblolnjhpnblkcekpdkpa) to add the JWT token to the header for protected routes.
 
+### ProConnect
+
+Super admins must log in with [ProConnect](https://partenaires.proconnect.gouv.fr/docs/fournisseur-service) (OpenID Connect); nobody else can, and nothing changes for other users. A super admin is an account with the `SUPER_ADMIN` role **and** an email listed in `PROCONNECT_SUPER_ADMIN_EMAILS`: ProConnect needs both, and either one alone already blocks the password. The list lives in the server environment, not in the repository, which is public.
+
+Once ProConnect is configured, for those accounts:
+- the password is refused (`POST /auth/jwt/create/`, through `core.utils.authentication.PasswordBackend`), with the same `INVALID_CREDENTIALS` as a wrong password;
+- tokens not issued by ProConnect are refused (`401 proconnect_required`, access and refresh): the sessions opened with a password before the switch end on their next request.
+
+Flow: the login form loads `GET /auth/proconnect/` (SHA-256 hashes of the listed emails, empty while ProConnect is off; the addresses never reach the front) and, when the typed email matches, shows the ProConnect button instead of the password. The button calls `GET /auth/proconnect/authorize/` for the ProConnect URL and a signed `flow` (state and nonce, valid 10 minutes) kept in the tab's sessionStorage. ProConnect sends the browser back to the front (`/login/proconnect`), which posts `code`, `state` and `flow` to `POST /auth/proconnect/login/`. The API checks the state, exchanges the code, verifies the ID token (signature from the JWKS, issuer, audience, nonce) and the userinfo `sub`, then returns `access`/`refresh` tokens marked `login_method: proconnect` (kept across refreshes) and a `logoutUrl`. A logout from the menu goes through that URL to end the ProConnect session too.
+
+| Variable | Value |
+|---|---|
+| `PROCONNECT_ISSUER` | `https://auth.agentconnect.gouv.fr/api/v2` (production) or `https://fca.integ01.dev-agentconnect.fr/api/v2` (integration) |
+| `PROCONNECT_CLIENT_ID`, `PROCONNECT_CLIENT_SECRET` | Credentials of the ProConnect service provider |
+| `PROCONNECT_REDIRECT_URI` | `https://<app domain>/login/proconnect/callback` |
+| `PROCONNECT_POST_LOGOUT_REDIRECT_URI` | `https://<app domain>/login` |
+| `PROCONNECT_SUPER_ADMIN_EMAILS` | The super admins, comma-separated (case is ignored) |
+| `PROCONNECT_ALLOW_INTEGRATION` | `false` by default, see below |
+
+Until all six variables above `PROCONNECT_ALLOW_INTEGRATION` are set, ProConnect is off and nothing changes: super admins keep their password, `/auth/proconnect/authorize/` answers 503. So the code can be deployed before the credentials exist; setting the variables (and restarting the API) is what makes ProConnect mandatory, and ends the super admins' password sessions at once.
+
+Adding a super admin: give the account the `SUPER_ADMIN` role, add its email to `PROCONNECT_SUPER_ADMIN_EMAILS`, restart the API. Removing one: the reverse; a listed email or a `SUPER_ADMIN` role left behind alone locks the account out.
+
+Declaring the service at ProConnect:
+- integration: create the app on the [partner portal](https://partenaires.proconnect.gouv.fr/apps), credentials are immediate. Production: a [DataPass](https://datapass.api.gouv.fr/agent-connect-fs), then the [creation form](https://www.demarches-simplifiees.fr/commencer/demande-creation-fs-fca).
+- declare both URLs exactly as set above (the trailing slash matters), for each environment (preprod and production app domains).
+- leave the ID token and userinfo signing algorithm on RS256 (ES256 also works; HS256 is refused).
+- scopes used: `openid email`.
+
+The integration platform lets anyone create an account with any email address (ProConnect Identité sandbox): pointed at a database with real super admin accounts, it would let anyone log in as them. The API therefore refuses an integration issuer when `ENVIRONMENT` is `preprod` or `production` (ProConnect then stays off), unless `PROCONNECT_ALLOW_INTEGRATION=true` is set on purpose (a database without real accounts). Preprod with real accounts should use the production platform, with the preprod URLs declared on the production service provider.
+
 ### Commands
 
 ```bash

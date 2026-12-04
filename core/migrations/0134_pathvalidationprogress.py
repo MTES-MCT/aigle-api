@@ -35,14 +35,14 @@ class Migration(migrations.Migration):
         migrations.AddConstraint(
             model_name="pathvalidationprogress",
             constraint=models.CheckConstraint(
-                check=models.Q(("item_count__gte", 1), ("item_count__lte", 31)),
+                condition=models.Q(("item_count__gte", 1), ("item_count__lte", 31)),
                 name="path_validation_progress_item_count_range",
             ),
         ),
         migrations.AddConstraint(
             model_name="pathvalidationprogress",
             constraint=models.CheckConstraint(
-                check=models.Q(
+                condition=models.Q(
                     django.db.models.lookups.Exact(
                         django.db.models.expressions.CombinedExpression(
                             models.F("checked_items"), ">>", models.F("item_count")

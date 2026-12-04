@@ -6,7 +6,7 @@ This file contains settings specific to production and preprod environments.
 
 import os
 from .base import *  # noqa: F403, F401
-from .base import DOMAIN, SECRET_KEY
+from .base import DATABASES, DOMAIN, SECRET_KEY
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = False
@@ -17,6 +17,28 @@ if not os.environ.get("DJANGO_SECRET_KEY") or SECRET_KEY.startswith("django-inse
     raise RuntimeError(
         "DJANGO_SECRET_KEY must be set to a strong, unique value in production."
     )
+
+# ---------------------------------------------------------------------------
+# Database connections
+# TCP connects from the API host to the DB are intermittently left unanswered: libpq
+# has no connect timeout, so the worker hung until gunicorn killed it (nginx 502 without
+# CORS headers). Fail fast, and reuse connections so requests rarely open a new one.
+# Keepalives detect an idle reused connection that the network dropped silently.
+# ---------------------------------------------------------------------------
+DATABASES = {
+    **DATABASES,
+    "default": {
+        **DATABASES["default"],
+        "CONN_MAX_AGE": int(os.environ.get("SQL_CONN_MAX_AGE", "600")),
+        "CONN_HEALTH_CHECKS": True,
+        "OPTIONS": {
+            "connect_timeout": int(os.environ.get("SQL_CONNECT_TIMEOUT", "5")),
+            "keepalives_idle": 60,
+            "keepalives_interval": 10,
+            "keepalives_count": 3,
+        },
+    },
+}
 
 # ---------------------------------------------------------------------------
 # HTTPS / transport security
@@ -34,7 +56,7 @@ SECURE_HSTS_INCLUDE_SUBDOMAINS = True
 SECURE_HSTS_PRELOAD = True
 
 # ---------------------------------------------------------------------------
-# Cookies (Django admin / session / CSRF) — HTTPS-only, not JS-readable.
+# Cookies (session / CSRF) — HTTPS-only, not JS-readable.
 # ---------------------------------------------------------------------------
 SESSION_COOKIE_SECURE = True
 SESSION_COOKIE_HTTPONLY = True
@@ -59,7 +81,10 @@ elif DOMAIN:
     CORS_ALLOWED_ORIGINS = [f"https://{DOMAIN}"]
 
 # Production logging configuration
-BASE_HANDLERS = ["console", "scaleway_loki"]
+SCW_COCKPIT_LOGS_ENABLED = bool(os.environ.get("SCW_COCKPIT_URL")) and (
+    os.environ.get("SCW_COCKPIT_LOGS_ENABLED", "true").lower() != "false"
+)
+BASE_HANDLERS = ["console"] + (["scaleway_loki"] if SCW_COCKPIT_LOGS_ENABLED else [])
 
 LOGGING = {
     "version": 1,
@@ -89,7 +114,7 @@ LOGGING = {
             "formatter": "verbose",
         },
         "scaleway_loki": {
-            "class": "logging_loki.LokiHandler",
+            "class": "core.utils.loki.BackgroundLokiHandler",
             "url": os.environ.get("SCW_COCKPIT_URL"),
             "tags": {
                 "job": "django_api",
@@ -99,7 +124,6 @@ LOGGING = {
                 os.environ.get("SCW_SECRET_KEY"),
                 os.environ.get("SCW_COCKPIT_TOKEN_SECRET_KEY"),
             ),
-            "version": "1",
         },
         "mail_admins": {
             "level": "ERROR",

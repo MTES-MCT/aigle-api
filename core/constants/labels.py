@@ -22,6 +22,8 @@ DETECTION_CONTROL_STATUSES_NAMES_MAP = {
 DETECTION_SOURCE_NAMES_MAP = {
     DetectionSource.INTERFACE_DRAWN: "Dessin interface",
     DetectionSource.ANALYSIS: "Analyse",
+    DetectionSource.BDTOPO: "BD TOPO",
+    DetectionSource.OPEN_STREET_MAP: "OpenStreetMap",
 }
 
 DETECTION_PRESCRIPTION_STATUSES_NAMES_MAP = {

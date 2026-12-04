@@ -22,10 +22,12 @@ class UserGroupType(models.TextChoices):
 
 
 class FeatureFlag(models.TextChoices):
-    """Every feature that can be switched on per user group. None for now.
+    """Every feature that can be switched on per user group.
 
     The label is what the admin form displays, so it is written for a human.
     """
+
+    PLAN_DE_CONTROLE = "PLAN_DE_CONTROLE", "Plan de contrôle"
 
 
 class UserGroup(TimestampedModelMixin, UuidModelMixin, DeletableModelMixin):
@@ -54,7 +56,7 @@ class UserGroup(TimestampedModelMixin, UuidModelMixin, DeletableModelMixin):
         indexes = UuidModelMixin.Meta.indexes + []
         constraints = [
             models.CheckConstraint(
-                check=models.Q(ArrayHasUniqueValues("feature_flags")),
+                condition=models.Q(ArrayHasUniqueValues("feature_flags")),
                 name="user_group_feature_flags_unique",
             ),
         ]
