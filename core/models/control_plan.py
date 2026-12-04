@@ -7,6 +7,7 @@ from common.models.uuid import UuidModelMixin
 from core.models.detection_data import DetectionControlStatus, DetectionValidationStatus
 from core.models.detection_object import DetectionObject
 from core.models.geo_commune import GeoCommune
+from core.models.geo_zone import GeoZone
 from core.models.parcel import Parcel
 from core.models.user import User
 from core.models.user_group import UserGroup
@@ -18,12 +19,17 @@ class ControlPlanStatus(models.TextChoices):
 
 
 class ControlPlan(TimestampedModelMixin, UuidModelMixin, DeletableModelMixin):
-    """The control plan of a user group, shared by its members: one active at a time,
-    the closed ones kept for the record."""
+    """A control plan of a user group on one of its communes or EPCIs, shared by its
+    members: one active per collectivity, the closed ones kept for the record."""
 
     name = models.CharField(max_length=DEFAULT_MAX_LENGTH)
     user_group = models.ForeignKey(
         UserGroup, related_name="control_plans", on_delete=models.CASCADE
+    )
+    # a GeoCommune or a GeoEpci, inside the group's territory. Null on plans closed
+    # before it existed (they covered several), or once a re-import dropped the zone.
+    collectivity = models.ForeignKey(
+        GeoZone, related_name="+", on_delete=models.SET_NULL, null=True
     )
     control_plan_status = models.CharField(
         max_length=DEFAULT_MAX_LENGTH,
@@ -41,12 +47,13 @@ class ControlPlan(TimestampedModelMixin, UuidModelMixin, DeletableModelMixin):
     class Meta:
         indexes = UuidModelMixin.Meta.indexes + []
         constraints = [
+            # a plan on an EPCI and one on a commune of it may run side by side
             models.UniqueConstraint(
-                fields=["user_group"],
+                fields=["user_group", "collectivity"],
                 condition=models.Q(
                     control_plan_status=ControlPlanStatus.ACTIVE, deleted=False
                 ),
-                name="control_plan_one_active_per_group",
+                name="control_plan_one_active_per_collectivity",
             ),
         ]
 

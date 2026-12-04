@@ -79,7 +79,7 @@ class ControlPlanAccessTests(ControlPlanTestCase):
                     "name": self.group.name,
                     "userGroupType": self.group.user_group_type,
                     "canEdit": True,
-                    "activeControlPlanUuid": None,
+                    "activeControlPlans": [],
                 }
             ],
         )
@@ -153,35 +153,82 @@ class ControlPlanAccessTests(ControlPlanTestCase):
 
 
 class ControlPlanLifecycleTests(ControlPlanTestCase):
-    def test_a_group_runs_one_plan_at_a_time(self):
-        plan = self.create_plan()
+    def test_a_group_runs_one_plan_per_collectivity(self):
+        epci = create_montpellier_mediterranee_epci(
+            department=self.herault, communes=[self.montpellier]
+        )
+        on_montpellier = self.create_plan()
+        on_beziers = self.create_plan(collectivity=self.beziers)
+        # an EPCI and a commune of it run side by side
+        on_epci = self.create_plan(collectivity=epci)
         (group,) = self.client.get(f"{PLAN_URL}groups/").json()
-        self.assertEqual(group["activeControlPlanUuid"], plan["uuid"])
+        self.assertEqual(
+            [plan["uuid"] for plan in group["activeControlPlans"]],
+            # by collectivity name: « Montpellier » before « Montpellier Méditerranée… »
+            [on_beziers["uuid"], on_montpellier["uuid"], on_epci["uuid"]],
+        )
+        self.assertEqual(
+            group["activeControlPlans"][0]["collectivity"],
+            {
+                "uuid": str(self.beziers.uuid),
+                "name": "Béziers",
+                "code": self.beziers.iso_code,
+                "geoZoneType": "COMMUNE",
+            },
+        )
 
         response = self.client.post(
-            PLAN_URL, {"userGroupUuid": str(self.group.uuid)}, format="json"
+            PLAN_URL,
+            {
+                "userGroupUuid": str(self.group.uuid),
+                "collectivityUuid": str(self.montpellier.uuid),
+            },
+            format="json",
         )
         self.assertEqual(response.status_code, 409, response.content)
+        # the plan to go to instead
+        self.assertEqual(response.json()["controlPlanUuid"], on_montpellier["uuid"])
 
         # closed, it makes way for the next one
-        self.client.post(f"{PLAN_URL}{plan['uuid']}/close/")
+        self.client.post(f"{PLAN_URL}{on_montpellier['uuid']}/close/")
         next_plan = self.create_plan()
-        (group,) = self.client.get(f"{PLAN_URL}groups/").json()
-        self.assertEqual(group["activeControlPlanUuid"], next_plan["uuid"])
+        self.assertEqual(next_plan["collectivity"]["uuid"], str(self.montpellier.uuid))
 
-    def test_a_plan_is_named_after_its_year_unless_named(self):
+    def test_another_group_may_plan_the_same_collectivity(self):
+        self.create_plan()
+        plan = self.create_plan(user_group=self.create_other_group())
+
+        self.assertEqual(plan["collectivity"]["uuid"], str(self.montpellier.uuid))
+
+    def test_a_plan_runs_on_a_commune_or_an_epci_of_the_territory(self):
         self.authenticate_user(self.writer)
+        for zone in (self.nimes, self.herault):
+            response = self.client.post(
+                PLAN_URL,
+                {
+                    "userGroupUuid": str(self.group.uuid),
+                    "collectivityUuid": str(zone.uuid),
+                },
+                format="json",
+            )
+            self.assertEqual(response.status_code, 400, response.content)
+            self.assertIn("collectivityUuid", response.json())
+
         response = self.client.post(
             PLAN_URL, {"userGroupUuid": str(self.group.uuid)}, format="json"
         )
+        self.assertEqual(response.status_code, 400)
 
-        self.assertEqual(response.status_code, 201, response.content)
+    def test_a_plan_is_named_after_its_collectivity_and_year_unless_named(self):
+        plan = self.create_plan(name=None)
+
         self.assertEqual(
-            response.json()["name"], f"Plan de contrôle {timezone.localdate().year}"
+            plan["name"],
+            f"Plan de contrôle Montpellier {timezone.localdate().year}",
         )
 
     def test_the_plans_of_a_same_year_are_told_apart(self):
-        base = f"Plan de contrôle {timezone.localdate().year}"
+        base = f"Plan de contrôle Montpellier {timezone.localdate().year}"
         names = []
         for _ in range(3):
             plan = self.create_plan(name=None)
@@ -190,15 +237,57 @@ class ControlPlanLifecycleTests(ControlPlanTestCase):
 
         self.assertEqual(names, [base, f"{base} (2)", f"{base} (3)"])
 
-    def test_a_plan_has_no_period_to_edit(self):
-        plan = self.create_plan()
-
-        self.assertNotIn("startDate", plan)
-        self.assertNotIn("endDate", plan)
-        response = self.client.patch(
-            f"{PLAN_URL}{plan['uuid']}/", {"name": "Renommé"}, format="json"
+    def test_the_collectivity_changes_until_the_first_validation(self):
+        parcel = self.make_parcel()
+        self.make_object(parcel)
+        beziers_parcel = self.make_parcel(commune=self.beziers)
+        self.make_object(beziers_parcel)
+        on_beziers = self.create_plan(collectivity=self.beziers, name=None)
+        plan = self.create_plan(name=None)
+        wave = self.create_wave(plan["uuid"]).json()
+        self.client.post(
+            f"{PARCEL_URL}{self.section(plan['uuid'], 'PROPOSED')[0]['uuid']}/exclude/"
         )
-        self.assertEqual(response.status_code, 405)
+
+        # another plan of the group runs there
+        response = self.client.patch(
+            f"{PLAN_URL}{plan['uuid']}/",
+            {"collectivityUuid": str(self.beziers.uuid)},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["controlPlanUuid"], on_beziers["uuid"])
+        self.client.delete(f"{PLAN_URL}{on_beziers['uuid']}/")
+
+        response = self.client.patch(
+            f"{PLAN_URL}{plan['uuid']}/",
+            {"collectivityUuid": str(self.beziers.uuid)},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["collectivity"]["name"], "Béziers")
+        self.assertEqual(
+            response.json()["name"],
+            f"Plan de contrôle Béziers {timezone.localdate().year}",
+        )
+        # the draft and its exclusions were Montpellier's
+        self.assertIsNone(response.json()["draftWave"])
+        self.assertFalse(ControlPlanWave.objects.filter(uuid=wave["uuid"]).exists())
+        self.assertEqual(self.section(plan["uuid"], "EXCLUDED"), [])
+
+        self.create_wave(plan["uuid"])
+        self.assertEqual(
+            self.proposed_parcel_ids(plan["uuid"]), [beziers_parcel.id_parcellaire]
+        )
+
+        validated, _ = self.plan_and_validate()
+        response = self.client.patch(
+            f"{PLAN_URL}{validated['uuid']}/",
+            {"collectivityUuid": str(self.beziers.uuid)},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 409)
+        self.assertNotIn("controlPlanUuid", response.json())
 
     def test_closing(self):
         plan = self.create_plan()
@@ -228,7 +317,11 @@ class ControlPlanLifecycleTests(ControlPlanTestCase):
 
         response = self.client.post(
             PLAN_URL,
-            {"userGroupUuid": str(self.group.uuid), "name": "Plan sans zone"},
+            {
+                "userGroupUuid": str(self.group.uuid),
+                "collectivityUuid": str(self.montpellier.uuid),
+                "name": "Plan sans zone",
+            },
             format="json",
         )
 
@@ -237,8 +330,8 @@ class ControlPlanLifecycleTests(ControlPlanTestCase):
 
 
 class ControlPlanEligibilityTests(ControlPlanTestCase):
-    def _proposed(self, **criteria):
-        plan = self.create_plan()
+    def _proposed(self, collectivity=None, **criteria):
+        plan = self.create_plan(collectivity=collectivity)
         response = self.create_wave(plan["uuid"], **criteria)
         self.assertEqual(response.status_code, 201, response.content)
         return set(self.proposed_parcel_ids(plan["uuid"]))
@@ -303,7 +396,7 @@ class ControlPlanEligibilityTests(ControlPlanTestCase):
 
         self.assertEqual(self._proposed(), {parcel.id_parcellaire})
 
-    def test_unverified_objects_follow_the_selected_statuses(self):
+    def test_unverified_objects_enter_with_the_suspect_ones(self):
         parcel = self.make_parcel()
         self.make_object(
             parcel,
@@ -313,8 +406,6 @@ class ControlPlanEligibilityTests(ControlPlanTestCase):
         )
 
         self.assertEqual(self._proposed(), {parcel.id_parcellaire})
-        ControlPlan.objects.update(deleted=True)
-        self.assertEqual(self._proposed(validationStatuses=["SUSPECT"]), set())
 
     def test_illegal_rides_with_suspect(self):
         parcel = self.make_parcel()
@@ -322,11 +413,9 @@ class ControlPlanEligibilityTests(ControlPlanTestCase):
             parcel, detections=[{"validation": DetectionValidationStatus.ILLEGAL}]
         )
 
-        self.assertEqual(
-            self._proposed(validationStatuses=["SUSPECT"]), {parcel.id_parcellaire}
-        )
+        self.assertEqual(self._proposed(), {parcel.id_parcellaire})
 
-    def test_prescribed_objects_are_left_out_unless_asked(self):
+    def test_prescribed_objects_never_enter(self):
         parcel = self.make_parcel()
         self.make_object(
             parcel,
@@ -334,10 +423,6 @@ class ControlPlanEligibilityTests(ControlPlanTestCase):
         )
 
         self.assertEqual(self._proposed(), set())
-        ControlPlan.objects.update(deleted=True)
-        self.assertEqual(
-            self._proposed(includePrescribed=True), {parcel.id_parcellaire}
-        )
 
     def test_score_threshold_but_drawn_objects_bypass_it(self):
         low = self.make_parcel()
@@ -380,7 +465,7 @@ class ControlPlanEligibilityTests(ControlPlanTestCase):
             {piscine.id_parcellaire},
         )
 
-    def test_parcels_with_an_official_report_or_what_follows_are_left_out(self):
+    def test_parcels_with_a_procedure_left_out_kept_alone_or_both(self):
         clean = self.make_parcel()
         self.make_object(clean)
         excluded = []
@@ -412,11 +497,15 @@ class ControlPlanEligibilityTests(ControlPlanTestCase):
         self.assertEqual(self._proposed(), {clean.id_parcellaire})
         ControlPlan.objects.update(deleted=True)
         self.assertEqual(
-            self._proposed(excludeOfficialReportParcels=False),
+            self._proposed(officialReportParcels="ANY"),
             {clean.id_parcellaire, *excluded},
         )
+        ControlPlan.objects.update(deleted=True)
+        self.assertEqual(self._proposed(officialReportParcels="WITH"), set(excluded))
 
-    def test_parcels_with_an_urbanism_authorization_are_left_out_unless_asked(self):
+    def test_parcels_with_an_authorization_left_out_kept_alone_or_both(self):
+        clean = self.make_parcel()
+        self.make_object(clean)
         parcel = self.make_parcel()
         self.make_object(parcel)
         _, (legal,) = self.make_object(
@@ -429,44 +518,46 @@ class ControlPlanEligibilityTests(ControlPlanTestCase):
             authorization_id="PC0341722200001",
         )
 
-        self.assertEqual(self._proposed(), set())
+        self.assertEqual(self._proposed(), {clean.id_parcellaire})
         ControlPlan.objects.update(deleted=True)
         self.assertEqual(
-            self._proposed(excludeAuthorizedParcels=False), {parcel.id_parcellaire}
+            self._proposed(authorizedParcels="ANY"),
+            {clean.id_parcellaire, parcel.id_parcellaire},
         )
-
-    def test_minimum_objects_count(self):
-        single = self.make_parcel()
-        self.make_object(single)
-        double = self.make_parcel()
-        self.make_object(double)
-        self.make_object(double, object_type=self.piscine)
-
-        self.assertEqual(self._proposed(minObjectsCount=2), {double.id_parcellaire})
+        ControlPlan.objects.update(deleted=True)
+        self.assertEqual(
+            self._proposed(authorizedParcels="WITH"), {parcel.id_parcellaire}
+        )
 
     def test_objects_without_a_parcel_never_enter(self):
         self.make_object(None, commune=self.montpellier)
 
         self.assertEqual(self._proposed(), set())
 
-    def test_perimeter(self):
+    def test_the_plan_takes_the_parcels_of_its_collectivity(self):
         montpellier = self.make_parcel()
         self.make_object(montpellier)
         beziers = self.make_parcel(commune=self.beziers)
         self.make_object(beziers)
 
         self.assertEqual(
-            self._proposed(communesUuids=[str(self.beziers.uuid)]),
-            {beziers.id_parcellaire},
+            self._proposed(collectivity=self.beziers), {beziers.id_parcellaire}
         )
+        ControlPlan.objects.update(deleted=True)
+        self.assertEqual(self._proposed(), {montpellier.id_parcellaire})
 
-    def test_a_perimeter_outside_the_territory_is_refused(self):
-        plan = self.create_plan()
+    def test_an_epci_takes_the_parcels_of_its_communes(self):
+        epci = create_montpellier_mediterranee_epci(
+            department=self.herault, communes=[self.montpellier]
+        )
+        montpellier = self.make_parcel()
+        self.make_object(montpellier)
+        beziers = self.make_parcel(commune=self.beziers)
+        self.make_object(beziers)
 
-        response = self.create_wave(plan["uuid"], communesUuids=[str(self.nimes.uuid)])
-
-        self.assertEqual(response.status_code, 400)
-        self.assertIn("communesUuids", response.json()["criteria"])
+        self.assertEqual(
+            self._proposed(collectivity=epci), {montpellier.id_parcellaire}
+        )
 
     def test_inactive_or_foreign_zones_are_refused(self):
         plan = self.create_plan()
@@ -838,6 +929,45 @@ class ControlPlanSuccessivePlansTests(ControlPlanTestCase):
                 detection__detection_object=plan_object.detection_object
             ).detection_control_status,
             DetectionControlStatus.TO_CONTROL,
+        )
+
+    def test_the_first_plan_removed_first_hands_its_statuses_over(self):
+        parcel = self.make_parcel()
+        detection_object, (detection,) = self.make_object(
+            parcel,
+            detections=[
+                {"validation": DetectionValidationStatus.DETECTED_NOT_VERIFIED}
+            ],
+        )
+        criteria = {
+            "objectTypesUuids": [str(self.cabane.uuid)],
+            "validationStatuses": [
+                DetectionValidationStatus.DETECTED_NOT_VERIFIED,
+                DetectionValidationStatus.SUSPECT,
+            ],
+        }
+        # the other group switches it first, this plan takes it « À contrôler »
+        other_plan, _ = self.plan_and_validate(
+            name="Cabanes de la commune",
+            user_group=self.create_other_group(),
+            **criteria,
+        )
+        plan, _ = self.plan_and_validate(name="Cabanes", **criteria)
+
+        for removed in (other_plan, plan):
+            for row in self.section(removed["uuid"], "PLANNED"):
+                if row["idParcellaire"] == parcel.id_parcellaire:
+                    response = self.client.post(f"{PARCEL_URL}{row['uuid']}/remove/")
+                    self.assertEqual(response.status_code, 200, response.content)
+
+        detection_data = DetectionData.objects.get(id=detection.detection_data_id)
+        self.assertEqual(
+            detection_data.detection_control_status,
+            DetectionControlStatus.NOT_CONTROLLED,
+        )
+        self.assertEqual(
+            detection_data.detection_validation_status,
+            DetectionValidationStatus.DETECTED_NOT_VERIFIED,
         )
 
     def test_the_other_parcels_to_control_say_where_they_come_from(self):
@@ -1262,32 +1392,51 @@ class ControlPlanEligibleCountTests(ControlPlanTestCase):
         )
         self.plan = self.create_plan()
 
-    def count(self, plan_uuid=None, **criteria):
+    def count(self, plan_uuid=None, collectivity=None, **criteria):
         return self.client.post(
-            f"{PLAN_URL}{plan_uuid or self.plan['uuid']}/eligible-count/",
-            {"criteria": self.criteria(**criteria)},
+            f"{PLAN_URL}eligible-count/",
+            {
+                "userGroupUuid": str(self.group.uuid),
+                "collectivityUuid": str((collectivity or self.montpellier).uuid),
+                "controlPlanUuid": plan_uuid or self.plan["uuid"],
+                "criteria": self.criteria(**criteria),
+            },
             format="json",
         )
 
     def test_the_count_is_what_a_wave_would_find(self):
-        for criteria, expected in (
-            ({}, {"eligibleParcelsCount": 4, "eligibleObjectsCount": 7}),
-            (
-                {"minObjectsCount": 2},
-                {"eligibleParcelsCount": 2, "eligibleObjectsCount": 5},
-            ),
-        ):
-            response = self.count(**criteria)
-            self.assertEqual(response.status_code, 200, response.content)
-            self.assertEqual(response.json(), expected)
+        response = self.count()
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(
+            response.json(), {"eligibleParcelsCount": 4, "eligibleObjectsCount": 7}
+        )
 
         # nothing stored
         self.assertFalse(ControlPlanWave.objects.exists())
         self.assertFalse(ControlPlanParcel.objects.exists())
 
-        wave = self.create_wave(self.plan["uuid"], parcels_count=1, minObjectsCount=2)
+        wave = self.create_wave(self.plan["uuid"], parcels_count=1)
         self.assertEqual(wave.status_code, 201, wave.content)
-        self.assertEqual(wave.json()["eligibleParcelsCount"], 2)
+        self.assertEqual(wave.json()["eligibleParcelsCount"], 4)
+
+    def test_a_plan_still_to_create_is_counted_on_its_collectivity(self):
+        beziers = self.make_parcel(commune=self.beziers)
+        self.make_object(beziers)
+
+        response = self.client.post(
+            f"{PLAN_URL}eligible-count/",
+            {
+                "userGroupUuid": str(self.group.uuid),
+                "collectivityUuid": str(self.beziers.uuid),
+                "criteria": self.criteria(),
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(
+            response.json(), {"eligibleParcelsCount": 1, "eligibleObjectsCount": 1}
+        )
 
     def test_the_proposed_parcels_of_the_draft_still_count(self):
         wave = self.create_wave(self.plan["uuid"], parcels_count=1).json()
@@ -1326,22 +1475,22 @@ class ControlPlanEligibleCountTests(ControlPlanTestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(set(response.json()["criteria"]), {"sort", "customZoneGroups"})
 
-        response = self.count(communesUuids=[str(self.nimes.uuid)])
+        response = self.count(collectivity=self.nimes)
         self.assertEqual(response.status_code, 400)
-        self.assertIn("communesUuids", response.json()["criteria"])
+        self.assertIn("collectivityUuid", response.json())
 
-        response = self.client.post(
-            f"{PLAN_URL}{self.plan['uuid']}/eligible-count/", {}, format="json"
-        )
+        response = self.client.post(f"{PLAN_URL}eligible-count/", {}, format="json")
         self.assertEqual(response.status_code, 400)
-        self.assertIn("criteria", response.json())
+        self.assertEqual(
+            set(response.json()), {"criteria", "userGroupUuid", "collectivityUuid"}
+        )
 
     def test_a_reader_is_refused(self):
         self.authenticate_user(self.reader)
 
         self.assertEqual(self.count().status_code, 403)
 
-    def test_the_plan_of_another_group_is_not_found(self):
+    def test_the_group_or_plan_of_another_group_is_not_found(self):
         stranger = create_regular_user(email="plan-count-stranger@test.com")
         other_group = create_user_group(name="Gard plan", geo_zones=[self.nimes])
         other_group.feature_flags = [FeatureFlag.PLAN_DE_CONTROLE]
@@ -1350,6 +1499,12 @@ class ControlPlanEligibleCountTests(ControlPlanTestCase):
         self.authenticate_user(stranger)
 
         self.assertEqual(self.count().status_code, 404)
+
+        self.authenticate_user(self.writer)
+        other_plan = self.create_plan(user_group=self.create_other_group())
+        response = self.count(plan_uuid=other_plan["uuid"])
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("controlPlanUuid", response.json())
 
     def test_a_closed_plan_conflicts(self):
         self.client.post(f"{PLAN_URL}{self.plan['uuid']}/close/")
@@ -1375,8 +1530,13 @@ class ControlPlanEligibleCountTests(ControlPlanTestCase):
         scope = {HEADER_NAME: str(self.group.uuid)}
 
         response = self.client.post(
-            f"{PLAN_URL}{self.plan['uuid']}/eligible-count/",
-            {"criteria": self.criteria()},
+            f"{PLAN_URL}eligible-count/",
+            {
+                "userGroupUuid": str(self.group.uuid),
+                "collectivityUuid": str(self.montpellier.uuid),
+                "controlPlanUuid": self.plan["uuid"],
+                "criteria": self.criteria(),
+            },
             format="json",
             **scope,
         )
@@ -1809,9 +1969,11 @@ class ControlPlanFollowUpTests(ControlPlanTestCase):
 
 class ControlPlanOptionsTests(ControlPlanTestCase):
     def test_criteria_options(self):
-        plan = self.create_plan()
+        self.authenticate_user(self.writer)
 
-        response = self.client.get(f"{PLAN_URL}{plan['uuid']}/criteria-options/")
+        response = self.client.get(
+            f"{PLAN_URL}criteria-options/?userGroupUuid={self.group.uuid}"
+        )
 
         self.assertEqual(response.status_code, 200)
         options = response.json()
@@ -1838,9 +2000,11 @@ class ControlPlanOptionsTests(ControlPlanTestCase):
         self.zone_a.save()
         self.zone_b.description = "Espace naturel sensible"
         self.zone_b.save()
-        plan = self.create_plan()
+        self.authenticate_user(self.writer)
 
-        options = self.client.get(f"{PLAN_URL}{plan['uuid']}/criteria-options/").json()
+        options = self.client.get(
+            f"{PLAN_URL}criteria-options/?userGroupUuid={self.group.uuid}"
+        ).json()
 
         self.assertEqual(
             {
@@ -1866,7 +2030,9 @@ class ControlPlanOptionsTests(ControlPlanTestCase):
         bateau = self._join_a_group_with_boats()
         plan = self.create_plan()
 
-        options = self.client.get(f"{PLAN_URL}{plan['uuid']}/criteria-options/")
+        options = self.client.get(
+            f"{PLAN_URL}criteria-options/?userGroupUuid={self.group.uuid}"
+        )
         self.assertNotIn(
             bateau.name,
             {object_type["name"] for object_type in options.json()["objectTypes"]},
@@ -1879,25 +2045,39 @@ class ControlPlanOptionsTests(ControlPlanTestCase):
     def test_a_group_without_categories_offers_the_caller_types(self):
         bateau = self._join_a_group_with_boats()
         self.group.object_type_categories.clear()
-        plan = self.create_plan()
+        self.authenticate_user(self.writer)
 
-        options = self.client.get(f"{PLAN_URL}{plan['uuid']}/criteria-options/")
+        options = self.client.get(
+            f"{PLAN_URL}criteria-options/?userGroupUuid={self.group.uuid}"
+        )
 
         self.assertEqual(
             [object_type["name"] for object_type in options.json()["objectTypes"]],
             [bateau.name],
         )
 
-    def test_criteria_options_default_perimeter(self):
-        plan = self.create_plan()
+    def test_criteria_options_need_a_group_of_the_caller(self):
+        self.authenticate_user(self.writer)
 
-        response = self.client.get(f"{PLAN_URL}{plan['uuid']}/criteria-options/")
-
-        # a group holding a department starts on its whole territory
         self.assertEqual(
-            response.json()["defaultPerimeter"], {"communes": [], "epcis": []}
+            self.client.get(f"{PLAN_URL}criteria-options/").status_code, 400
         )
-        self.assertIsNone(response.json()["singleCommune"])
+        self.assertEqual(
+            self.client.get(
+                f"{PLAN_URL}criteria-options/?userGroupUuid={uuid4()}"
+            ).status_code,
+            404,
+        )
+
+    def test_no_default_collectivity_for_a_ddtm_of_a_department(self):
+        self.authenticate_user(self.writer)
+
+        options = self.client.get(
+            f"{PLAN_URL}criteria-options/?userGroupUuid={self.group.uuid}"
+        ).json()
+
+        self.assertIsNone(options["defaultCollectivity"])
+        self.assertFalse(options["singleCollectivity"])
 
     def test_the_single_commune_of_a_group(self):
         commune_group = create_user_group(
@@ -1916,8 +2096,15 @@ class ControlPlanOptionsTests(ControlPlanTestCase):
             },
         )
         self.assertIsNone(ControlPlanService.single_commune(communes_group))
+        # even a DDTM: there is nothing else to pick
+        commune_group.user_group_type = UserGroupType.DDTM
+        commune_group.save()
+        self.assertEqual(
+            ControlPlanService.default_collectivity(commune_group)["uuid"],
+            self.montpellier.uuid,
+        )
 
-    def test_default_perimeter_of_a_collectivity(self):
+    def test_default_collectivity_of_a_collectivity_group(self):
         epci = create_montpellier_mediterranee_epci(department=self.herault)
         communes_group = create_user_group(
             name="Communes plan", geo_zones=[self.montpellier, self.beziers]
@@ -1927,49 +2114,61 @@ class ControlPlanOptionsTests(ControlPlanTestCase):
             group.user_group_type = UserGroupType.COLLECTIVITY
             group.save()
 
+        self.assertIsNone(ControlPlanService.default_collectivity(communes_group))
         self.assertEqual(
-            ControlPlanService.default_perimeter(communes_group),
+            ControlPlanService.default_collectivity(epci_group),
             {
-                "communes": [
-                    {
-                        "uuid": commune.uuid,
-                        "name": commune.name,
-                        "code": commune.iso_code,
-                    }
-                    for commune in sorted(
-                        [self.montpellier, self.beziers], key=lambda c: c.name
-                    )
-                ],
-                "epcis": [],
-            },
-        )
-        self.assertEqual(
-            ControlPlanService.default_perimeter(epci_group),
-            {
-                "communes": [],
-                "epcis": [
-                    {"uuid": epci.uuid, "name": epci.name, "code": epci.siren_code}
-                ],
+                "uuid": epci.uuid,
+                "name": epci.name,
+                "code": epci.siren_code,
+                "geo_zone_type": "EPCI",
+                "active_control_plan": None,
             },
         )
 
-    def test_no_default_perimeter_for_a_ddtm_or_a_department(self):
-        ddtm = create_user_group(
-            name="DDTM communes plan", geo_zones=[self.montpellier]
+    def test_collectivities_of_the_territory_with_their_running_plan(self):
+        epci = create_montpellier_mediterranee_epci(
+            department=self.herault, communes=[self.montpellier]
         )
-        ddtm.user_group_type = UserGroupType.DDTM
-        ddtm.save()
-        department = create_user_group(
-            name="Département plan", geo_zones=[self.herault, self.montpellier]
-        )
-        department.user_group_type = UserGroupType.COLLECTIVITY
-        department.save()
+        plan = self.create_plan(name=None)
+        url = f"{PLAN_URL}collectivities/?userGroupUuid={self.group.uuid}"
 
-        for group in (ddtm, department):
-            self.assertEqual(
-                ControlPlanService.default_perimeter(group),
-                {"communes": [], "epcis": []},
-            )
+        response = self.client.get(url)
+
+        self.assertEqual(response.status_code, 200, response.content)
+        rows = response.json()
+        # EPCIs first, then the communes, never another department's
+        self.assertEqual(rows[0]["uuid"], str(epci.uuid))
+        self.assertEqual(rows[0]["geoZoneType"], "EPCI")
+        self.assertNotIn(str(self.nimes.uuid), [row["uuid"] for row in rows])
+        by_uuid = {row["uuid"]: row for row in rows}
+        self.assertEqual(
+            by_uuid[str(self.montpellier.uuid)]["activeControlPlan"],
+            {"uuid": plan["uuid"], "name": plan["name"]},
+        )
+        self.assertIsNone(by_uuid[str(self.beziers.uuid)]["activeControlPlan"])
+
+        for q in ("bez", "BÉZ", self.beziers.iso_code):
+            names = [
+                row["name"]
+                for row in self.client.get(
+                    f"{PLAN_URL}collectivities/",
+                    {"userGroupUuid": str(self.group.uuid), "q": q},
+                ).json()
+            ]
+            self.assertIn("Béziers", names, q)
+            self.assertNotIn("Montpellier", names, q)
+
+        (row,) = self.client.get(
+            f"{PLAN_URL}collectivities/",
+            {
+                "userGroupUuid": str(self.group.uuid),
+                "collectivityUuid": str(self.beziers.uuid),
+            },
+        ).json()
+        self.assertEqual(row["name"], "Béziers")
+
+        self.assertEqual(self.client.get(f"{PLAN_URL}collectivities/").status_code, 400)
 
     def test_prerequisites(self):
         unverified = self.make_parcel()
@@ -1979,7 +2178,14 @@ class ControlPlanOptionsTests(ControlPlanTestCase):
                 {"validation": DetectionValidationStatus.DETECTED_NOT_VERIFIED}
             ],
         )
-        self.make_object(None, commune=self.montpellier)
+        # an object without parcel never enters a plan: left out of the count
+        self.make_object(
+            None,
+            commune=self.montpellier,
+            detections=[
+                {"validation": DetectionValidationStatus.DETECTED_NOT_VERIFIED}
+            ],
+        )
         self.authenticate_user(self.writer)
 
         response = self.client.get(
@@ -1989,11 +2195,7 @@ class ControlPlanOptionsTests(ControlPlanTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
             response.json(),
-            {
-                "customZonesCount": 2,
-                "unverifiedObjectsCount": 1,
-                "objectsWithoutParcelCount": 1,
-            },
+            {"customZonesCount": 2, "unverifiedObjectsCount": 1},
         )
 
     def test_prerequisites_count_only_the_objects_in_the_zones(self):
@@ -2007,7 +2209,6 @@ class ControlPlanOptionsTests(ControlPlanTestCase):
                 }
             ],
         )
-        self.make_object(None, commune=self.montpellier, zones=())
         self.authenticate_user(self.writer)
 
         response = self.client.get(
@@ -2015,7 +2216,6 @@ class ControlPlanOptionsTests(ControlPlanTestCase):
         )
 
         self.assertEqual(response.json()["unverifiedObjectsCount"], 0)
-        self.assertEqual(response.json()["objectsWithoutParcelCount"], 0)
 
     def test_prerequisites_of_a_group_without_active_zones(self):
         self.zone_a.geo_custom_zone_status = GeoCustomZoneStatus.INACTIVE
@@ -2162,14 +2362,49 @@ class ControlPlanObjectSheetTests(ControlPlanTestCase):
                 (
                     "Commune plan",
                     "OBJECT_IN_PLAN",
-                    {"uuid": plan["uuid"], "name": plan["name"]},
+                    {
+                        "uuid": plan["uuid"],
+                        "name": plan["name"],
+                        "collectivity": plan["collectivity"],
+                    },
                 ),
                 ("DDTM 34 plan", "NO_PLAN", None),
             ],
         )
+        # where a new plan would run
+        self.assertEqual(statuses[1]["commune"]["uuid"], str(self.montpellier.uuid))
 
         outside, _ = self.make_object(self.make_parcel(commune=self.nimes))
         self.assertEqual(self.status(outside), [])
+
+    def test_one_status_per_plan_covering_the_parcel(self):
+        epci = create_montpellier_mediterranee_epci(
+            department=self.herault, communes=[self.montpellier]
+        )
+        on_epci, _ = self.plan_and_validate(collectivity=epci)
+        on_beziers = self.create_plan(collectivity=self.beziers)
+
+        statuses = self.status(self.planned_object)
+
+        self.assertEqual(
+            [(status["controlPlan"]["uuid"], status["state"]) for status in statuses],
+            [(on_epci["uuid"], "OBJECT_IN_PLAN")],
+        )
+
+        on_commune = self.create_plan()
+        self.assertEqual(
+            [
+                status["controlPlan"]["uuid"]
+                for status in self.status(self.planned_object)
+            ],
+            [on_commune["uuid"], on_epci["uuid"]],
+        )
+        beziers_parcel = self.make_parcel(commune=self.beziers)
+        self.make_object(beziers_parcel)
+        response = self.add(on_epci["uuid"], beziers_parcel)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("parcelUuid", response.json())
+        self.assertNotEqual(on_beziers["uuid"], on_epci["uuid"])
 
     def test_a_plan_in_preparation_takes_no_parcel_by_hand(self):
         plan = self.create_plan()

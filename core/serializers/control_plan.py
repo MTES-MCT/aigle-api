@@ -1,10 +1,10 @@
 from rest_framework import serializers
 
 from core.constants.control_plan import (
-    DEFAULT_SCORE_MIN,
+    DEFAULT_PARCEL_CRITERION,
     DEFAULT_SORT,
     MAX_PARCELS_COUNT,
-    SELECTABLE_VALIDATION_STATUSES,
+    ControlPlanParcelCriterion,
     ControlPlanSort,
 )
 from core.models.control_plan import (
@@ -26,35 +26,28 @@ def _unique(value, message):
 
 
 class ControlPlanCriteriaSerializer(serializers.Serializer):
-    # perimeter inside the group territory; both empty: the whole territory
-    communes_uuids = serializers.ListField(child=serializers.UUIDField(), default=list)
-    epcis_uuids = serializers.ListField(child=serializers.UUIDField(), default=list)
+    """What an agent picks for a wave. The perimeter is the plan's collectivity, the
+    statuses, score and prescription of the objects are fixed (core.constants)."""
+
     object_types_uuids = serializers.ListField(
         child=serializers.UUIDField(), min_length=1
     )
-    score_min = serializers.FloatField(
-        min_value=0, max_value=1, default=DEFAULT_SCORE_MIN
-    )
-    validation_statuses = serializers.ListField(
-        child=serializers.ChoiceField(choices=SELECTABLE_VALIDATION_STATUSES),
-        min_length=1,
-        default=lambda: list(SELECTABLE_VALIDATION_STATUSES),
-    )
-    include_prescribed = serializers.BooleanField(default=False)
     custom_zone_groups = serializers.ListField(
         child=serializers.ListField(child=serializers.UUIDField(), min_length=1),
         min_length=1,
     )
-    exclude_authorized_parcels = serializers.BooleanField(default=True)
-    exclude_official_report_parcels = serializers.BooleanField(default=True)
-    min_objects_count = serializers.IntegerField(min_value=1, default=1)
+    # « Parcelles avec procédure en cours »
+    official_report_parcels = serializers.ChoiceField(
+        choices=ControlPlanParcelCriterion.choices, default=DEFAULT_PARCEL_CRITERION
+    )
+    # « Autorisation d'urbanisme »
+    authorized_parcels = serializers.ChoiceField(
+        choices=ControlPlanParcelCriterion.choices, default=DEFAULT_PARCEL_CRITERION
+    )
     # the order of the proposal, which picks its first parcels
     sort = serializers.ChoiceField(
         choices=ControlPlanSort.choices, default=DEFAULT_SORT
     )
-
-    def validate_validation_statuses(self, value):
-        return _unique(value, "Un état de conformité est choisi deux fois")
 
     def validate_custom_zone_groups(self, value):
         _unique(
@@ -68,8 +61,6 @@ class ControlPlanCriteriaSerializer(serializers.Serializer):
         """JSON-ready (uuids as strings), snake_case like the rest of the stored data."""
         return {
             **validated_data,
-            "communes_uuids": [str(uuid) for uuid in validated_data["communes_uuids"]],
-            "epcis_uuids": [str(uuid) for uuid in validated_data["epcis_uuids"]],
             "object_types_uuids": [
                 str(uuid) for uuid in validated_data["object_types_uuids"]
             ],
@@ -87,6 +78,10 @@ class ControlPlanWaveInputSerializer(serializers.Serializer):
 
 
 class ControlPlanEligibleCountInputSerializer(serializers.Serializer):
+    user_group_uuid = serializers.UUIDField()
+    collectivity_uuid = serializers.UUIDField()
+    # the plan being prepared, whose parcels already taken are left out; none for a new one
+    control_plan_uuid = serializers.UUIDField(required=False, allow_null=True)
     criteria = ControlPlanCriteriaSerializer()
 
 
@@ -135,8 +130,15 @@ class ControlPlanAddParcelInputSerializer(serializers.Serializer):
 
 class ControlPlanCreateSerializer(serializers.Serializer):
     user_group_uuid = serializers.UUIDField()
-    # « Plan de contrôle <year> » when left out
+    # a commune or an EPCI of the group's territory
+    collectivity_uuid = serializers.UUIDField()
+    # « Plan de contrôle <collectivity> <year> » when left out
     name = serializers.CharField(max_length=255, required=False)
+
+
+class ControlPlanUpdateSerializer(serializers.Serializer):
+    # until a wave is validated
+    collectivity_uuid = serializers.UUIDField()
 
 
 class ControlPlanSerializer(UuidTimestampedModelSerializerMixin):
@@ -146,6 +148,7 @@ class ControlPlanSerializer(UuidTimestampedModelSerializerMixin):
             "name",
             "control_plan_status",
             "user_group",
+            "collectivity",
             "closed_at",
             "can_edit",
             "validated_waves_count",
@@ -155,6 +158,7 @@ class ControlPlanSerializer(UuidTimestampedModelSerializerMixin):
         ]
 
     user_group = serializers.SerializerMethodField()
+    collectivity = serializers.SerializerMethodField()
     can_edit = serializers.SerializerMethodField()
     validated_waves_count = serializers.SerializerMethodField()
     draft_wave = serializers.SerializerMethodField()
@@ -164,6 +168,13 @@ class ControlPlanSerializer(UuidTimestampedModelSerializerMixin):
 
     def get_user_group(self, obj: ControlPlan):
         return {"uuid": obj.user_group.uuid, "name": obj.user_group.name}
+
+    def get_collectivity(self, obj: ControlPlan):
+        from core.services.control_plan import serialize_collectivity
+
+        if obj.collectivity is None:
+            return None
+        return serialize_collectivity(obj.collectivity)
 
     def get_can_edit(self, obj: ControlPlan):
         permission = self.context["control_plan_permission"]
@@ -313,9 +324,33 @@ class ControlPlanOutOfPlanParcelSerializer(ParcelListItemSerializer):
         return self.context.get("origins", {}).get(obj.id, [])
 
 
+class ControlPlanCollectivitySerializer(serializers.Serializer):
+    uuid = serializers.UUIDField()
+    name = serializers.CharField()
+    code = serializers.CharField()
+    geo_zone_type = serializers.CharField()
+
+
+class ControlPlanActivePlanSerializer(serializers.Serializer):
+    uuid = serializers.UUIDField()
+    name = serializers.CharField()
+    collectivity = ControlPlanCollectivitySerializer(allow_null=True)
+
+
 class ControlPlanGroupSerializer(serializers.Serializer):
     uuid = serializers.UUIDField()
     name = serializers.CharField()
     user_group_type = serializers.CharField()
     can_edit = serializers.BooleanField()
-    active_control_plan_uuid = serializers.UUIDField(allow_null=True)
+    # one per collectivity, by name
+    active_control_plans = ControlPlanActivePlanSerializer(many=True)
+
+
+class ControlPlanReferenceSerializer(serializers.Serializer):
+    uuid = serializers.UUIDField()
+    name = serializers.CharField()
+
+
+class ControlPlanCollectivityOptionSerializer(ControlPlanCollectivitySerializer):
+    # the group's plan running on it: a second one cannot be created
+    active_control_plan = ControlPlanReferenceSerializer(allow_null=True)

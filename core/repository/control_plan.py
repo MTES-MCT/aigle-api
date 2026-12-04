@@ -18,8 +18,10 @@ from core.constants.control_plan import (
     CLOSED_VALIDATION_STATUSES,
     CONTROLLED_STATUSES,
     CURRENT_DETECTION_TILE_SET_TYPES,
+    DEFAULT_SCORE_MIN,
     EXCLUDED_TILE_SET_STATUSES,
     OFFICIAL_REPORT_CONTROL_STATUSES,
+    PLAN_VALIDATION_STATUSES,
     PLANNABLE_CONTROL_STATUSES,
 )
 from core.models.control_plan import (
@@ -56,17 +58,14 @@ IN_CHUNK_SIZE = 10000
 class EligibilityCriteria:
     """The criteria of a wave, resolved to ids against the group."""
 
-    # perimeter inside the territory; None for the whole territory
+    # the plan's collectivity, inside the territory; None for the whole territory
     commune_ids: Optional[List[int]]
     object_type_uuids: List[str]
-    score_min: float
-    validation_statuses: List[str]
-    include_prescribed: bool
     # GeoZone ids of the selected zones à enjeux, by priority
     zone_groups: List[List[int]]
-    exclude_authorized_parcels: bool
-    exclude_official_report_parcels: bool
-    min_objects_count: int
+    # ControlPlanParcelCriterion values
+    official_report_parcels: str
+    authorized_parcels: str
     # a ControlPlanSort
     sort: str
     # False for a parcel an agent adds by hand: the zones then only name where its objects are
@@ -243,21 +242,27 @@ def eligible_detections(
             user_group, criteria.commune_ids
         ),
         detection_object__object_type__uuid__in=criteria.object_type_uuids,
-        detection_data__detection_validation_status__in=criteria.validation_statuses,
+        detection_data__detection_validation_status__in=PLAN_VALIDATION_STATUSES,
         detection_data__detection_control_status__in=PLANNABLE_CONTROL_STATUSES,
     )
-    queryset = score_at_least(queryset, criteria.score_min)
+    queryset = score_at_least(queryset, DEFAULT_SCORE_MIN)
     if criteria.zones_required:
         queryset = in_zones(queryset, criteria.zone_ids)
 
-    if not criteria.include_prescribed:
-        queryset = exclude_prescribed(queryset)
+    queryset = exclude_prescribed(queryset)
 
     if control_plan is not None:
         queryset = queryset.exclude(
             detection_object__parcel_id__in=parcels_taken_by_plan(
                 control_plan, ranked_draft_id
             )
+        ).exclude(
+            # on a parcel cut again since (new cadastre), an object the plan holds
+            # already: one row restores it, never two
+            detection_object_id__in=ControlPlanParcelObject.objects.filter(
+                control_plan_parcel__control_plan=control_plan,
+                control_plan_parcel__control_plan_parcel_status=ControlPlanParcelStatus.PLANNED,
+            ).values("detection_object_id")
         )
 
     if parcel_ids is not None:

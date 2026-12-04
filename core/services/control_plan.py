@@ -20,13 +20,16 @@ from simple_history.utils import bulk_update_with_history
 
 from core.constants.control_plan import (
     CONTROL_PLAN_HISTORY_CHANGE_REASON,
+    DEFAULT_PARCEL_CRITERION,
     DEFAULT_SCORE_MIN,
     DEFAULT_SORT,
     MIN_WAITING_LIST_SIZE,
+    PLAN_VALIDATION_STATUSES,
     PLANNABLE_CONTROL_STATUSES,
     PROPOSAL_STATEMENT_TIMEOUT_MS,
     ControlPlanFollowUpStatus,
     ControlPlanObjectState,
+    ControlPlanParcelCriterion,
     ControlPlanParcelSection,
     ControlPlanSort,
 )
@@ -43,6 +46,7 @@ from core.models.detection import Detection
 from core.models.detection_data import (
     DetectionControlStatus,
     DetectionData,
+    DetectionPrescriptionStatus,
     DetectionValidationStatus,
 )
 from core.models.detection_object import DetectionObject
@@ -77,6 +81,7 @@ from core.repository.control_plan import (
 )
 from core.utils.cache import invalidate_count_caches
 from core.utils.exceptions import Conflict
+from core.utils.string import normalize
 
 # the ids shown with a parcel to open it on the map
 MAX_DETECTION_OBJECT_UUIDS = 50
@@ -147,48 +152,53 @@ def plan_object_types(
 # ----------------------------------------------------------------------- criteria
 
 
-def _resolve_perimeter(
-    criteria: dict, user_group: UserGroup, errors: dict
-) -> Optional[List[int]]:
-    communes_uuids = [str(uuid) for uuid in criteria.get("communes_uuids") or []]
-    epcis_uuids = [str(uuid) for uuid in criteria.get("epcis_uuids") or []]
-    if not communes_uuids and not epcis_uuids:
-        return None
+COLLECTIVITY_TYPES = [GeoZoneType.COMMUNE, GeoZoneType.EPCI]
 
-    territory_ids = set(territory_communes(user_group).values_list("id", flat=True))
-    commune_ids = set()
 
-    requested = {
-        str(uuid): commune_id
-        for uuid, commune_id in GeoCommune.objects.filter(
-            uuid__in=communes_uuids
-        ).values_list("uuid", "id")
+def serialize_collectivity(zone: GeoZone) -> dict:
+    """A plan's commune or EPCI, with the code that tells two namesakes apart."""
+    # a GeoZone row reaches its child's code through the parent link
+    if zone.geo_zone_type == GeoZoneType.COMMUNE:
+        code = getattr(zone, "iso_code", None) or zone.geocommune.iso_code
+    else:
+        code = getattr(zone, "siren_code", None) or zone.geoepci.siren_code
+    return {
+        "uuid": zone.uuid,
+        "name": zone.name,
+        "code": code,
+        "geo_zone_type": zone.geo_zone_type,
     }
-    for commune_uuid in communes_uuids:
-        commune_id = requested.get(commune_uuid)
-        if commune_id not in territory_ids:
-            errors["communes_uuids"] = [
-                "Une des communes choisies ne fait pas partie du territoire du groupe"
-            ]
-            continue
-        commune_ids.add(commune_id)
 
-    communes_by_epci = defaultdict(set)
-    for epci_uuid, commune_id in GeoCommune.objects.filter(
-        epci__uuid__in=epcis_uuids
-    ).values_list("epci__uuid", "id"):
-        communes_by_epci[str(epci_uuid)].add(commune_id)
-    for epci_uuid in epcis_uuids:
-        inside = communes_by_epci[epci_uuid] & territory_ids
-        if not inside:
-            errors["epcis_uuids"] = [
-                "Un des EPCI choisis ne fait pas partie du territoire du groupe"
-            ]
-            continue
-        # an EPCI straddling the territory keeps its communes inside
-        commune_ids |= inside
 
-    return sorted(commune_ids)
+def collectivity_commune_ids(
+    user_group: UserGroup, collectivity: Optional[GeoZone]
+) -> List[int]:
+    """The communes of a plan's collectivity inside the group's territory: an EPCI
+    straddling it keeps its communes inside."""
+    if collectivity is None:
+        return []
+    communes = territory_communes(user_group)
+    if collectivity.geo_zone_type == GeoZoneType.EPCI:
+        communes = communes.filter(epci_id=collectivity.id)
+    else:
+        communes = communes.filter(id=collectivity.id)
+    return sorted(communes.values_list("id", flat=True))
+
+
+def resolve_collectivity(user_group: UserGroup, collectivity_uuid) -> GeoZone:
+    """A commune or an EPCI the group's plan may run on. Raises a 400."""
+    collectivity = GeoZone.objects.filter(
+        uuid=collectivity_uuid, geo_zone_type__in=COLLECTIVITY_TYPES, deleted=False
+    ).first()
+    if collectivity is None or not collectivity_commune_ids(user_group, collectivity):
+        raise ValidationError(
+            {
+                "collectivity_uuid": [
+                    "Cette commune ou cet EPCI ne fait pas partie du territoire du groupe"
+                ]
+            }
+        )
+    return collectivity
 
 
 def _resolve_zone_groups(
@@ -215,11 +225,11 @@ def resolve_criteria(
     user: User,
     request_scoped_user_group: Optional[UserGroup],
     user_group: UserGroup,
+    commune_ids: List[int],
 ) -> EligibilityCriteria:
-    """The stored criteria, checked against the group as it is now (a zone may have been
-    deactivated since). Raises a 400 keyed under `criteria`."""
+    """The stored criteria on the plan's communes, checked against the group as it is now
+    (a zone may have been deactivated since). Raises a 400 keyed under `criteria`."""
     errors = {}
-    commune_ids = _resolve_perimeter(criteria, user_group, errors)
     zone_groups = _resolve_zone_groups(criteria, user_group, errors)
 
     allowed = {
@@ -239,21 +249,14 @@ def resolve_criteria(
     if errors:
         raise ValidationError({"criteria": errors})
 
-    validation_statuses = list(criteria["validation_statuses"])
-    # ILLEGAL is not selectable any more but still in data: it rides with SUSPECT
-    if DetectionValidationStatus.SUSPECT in validation_statuses:
-        validation_statuses.append(DetectionValidationStatus.ILLEGAL)
-
     return EligibilityCriteria(
         commune_ids=commune_ids,
         object_type_uuids=object_type_uuids,
-        score_min=criteria["score_min"],
-        validation_statuses=validation_statuses,
-        include_prescribed=criteria["include_prescribed"],
         zone_groups=zone_groups,
-        exclude_authorized_parcels=criteria["exclude_authorized_parcels"],
-        exclude_official_report_parcels=criteria["exclude_official_report_parcels"],
-        min_objects_count=criteria["min_objects_count"],
+        official_report_parcels=criteria.get(
+            "official_report_parcels", DEFAULT_PARCEL_CRITERION
+        ),
+        authorized_parcels=criteria.get("authorized_parcels", DEFAULT_PARCEL_CRITERION),
         # a wave stored before the single sort has none
         sort=(
             criteria["sort"]
@@ -281,29 +284,22 @@ def manual_criteria(
     user: User,
     request_scoped_user_group: Optional[UserGroup],
     user_group: UserGroup,
+    commune_ids: Optional[List[int]] = None,
 ) -> EligibilityCriteria:
-    """A parcel an agent adds by hand: its objects to treat, as the default criteria of a
-    wave see them, but in or out of the zones à enjeux and whatever the parcel holds (an
-    official report, an authorization): the agent picked it."""
+    """A parcel an agent adds by hand: its objects to treat, as a wave sees them, but in
+    or out of the zones à enjeux and whatever the parcel holds (a procedure, an
+    authorization): the agent picked it."""
     return EligibilityCriteria(
-        commune_ids=None,
+        commune_ids=commune_ids,
         object_type_uuids=[
             str(object_type.uuid)
             for object_type, _ in plan_object_types(
                 user, request_scoped_user_group, user_group
             )
         ],
-        score_min=DEFAULT_SCORE_MIN,
-        validation_statuses=[
-            DetectionValidationStatus.DETECTED_NOT_VERIFIED,
-            DetectionValidationStatus.SUSPECT,
-            DetectionValidationStatus.ILLEGAL,
-        ],
-        include_prescribed=False,
         zone_groups=_zone_groups_of(user_group),
-        exclude_authorized_parcels=False,
-        exclude_official_report_parcels=False,
-        min_objects_count=1,
+        official_report_parcels=ControlPlanParcelCriterion.ANY,
+        authorized_parcels=ControlPlanParcelCriterion.ANY,
         sort=DEFAULT_SORT,
         zones_required=False,
     )
@@ -451,17 +447,20 @@ def _collect_candidates(
                 group_by_zone[zone_id]
             )
 
-    excluded = set()
-    if criteria.exclude_official_report_parcels:
-        excluded |= parcels_with_official_report(candidates.keys())
-    if criteria.exclude_authorized_parcels:
-        excluded |= parcels_with_authorization(candidates.keys())
+    kept = set(candidates)
+    for mode, parcels_with in (
+        (criteria.official_report_parcels, parcels_with_official_report),
+        (criteria.authorized_parcels, parcels_with_authorization),
+    ):
+        if mode == ControlPlanParcelCriterion.WITHOUT:
+            kept -= parcels_with(kept)
+        elif mode == ControlPlanParcelCriterion.WITH:
+            kept &= parcels_with(kept)
 
     return {
         parcel_id: candidate
         for parcel_id, candidate in candidates.items()
-        if parcel_id not in excluded
-        and len(candidate.objects) >= criteria.min_objects_count
+        if parcel_id in kept
     }
 
 
@@ -532,7 +531,7 @@ def _eligible_parcels(
     user: User,
     user_group: UserGroup,
     criteria: EligibilityCriteria,
-    control_plan: ControlPlan,
+    control_plan: Optional[ControlPlan],
     ranked_draft_id: Optional[int] = None,
 ) -> Tuple[Dict[int, _ParcelCandidate], Dict[int, _ParcelInfo]]:
     """The parcels a wave computed now ranks, shared by the proposal and its live count."""
@@ -731,7 +730,11 @@ def _lock_active_plan(control_plan_id: int) -> ControlPlan:
         .select_related("user_group")
         .get(pk=control_plan_id)
     )
-    if control_plan.control_plan_status != ControlPlanStatus.ACTIVE:
+    # deleted while this request waited for the lock: its status stays ACTIVE
+    if (
+        control_plan.deleted
+        or control_plan.control_plan_status != ControlPlanStatus.ACTIVE
+    ):
         raise Conflict(CLOSED_PLAN_MESSAGE)
     return control_plan
 
@@ -762,8 +765,8 @@ def _lock_switchable(
     request_scoped_user_group: Optional[UserGroup],
 ) -> Dict[int, DetectionData]:
     """The detection data of the candidates, locked then read again: an agent may have
-    controlled one of them meanwhile, or another group's plan taken it. The candidates
-    keep the objects the caller may switch « À contrôler » now."""
+    controlled, validated or prescribed one of them meanwhile, or another group's plan
+    taken it. The candidates keep the objects the caller may switch « À contrôler » now."""
     detection_data_ids = [
         obj.detection_data_id
         for candidate in candidates.values()
@@ -779,6 +782,9 @@ def _lock_switchable(
         detection_data_id
         for detection_data_id, detection_data in detection_datas.items()
         if detection_data.detection_control_status in PLANNABLE_CONTROL_STATUSES
+        and detection_data.detection_validation_status in PLAN_VALIDATION_STATUSES
+        and detection_data.detection_prescription_status
+        != DetectionPrescriptionStatus.PRESCRIBED
     ]
     switchable_ids = set(
         DetectionPermission(user=user, scoped_user_group=request_scoped_user_group)
@@ -926,7 +932,11 @@ class ControlPlanWaveService:
         control_plan = wave.control_plan
         user_group = control_plan.user_group
         criteria = resolve_criteria(
-            wave.criteria, user, request_scoped_user_group, user_group
+            wave.criteria,
+            user,
+            request_scoped_user_group,
+            user_group,
+            collectivity_commune_ids(user_group, control_plan.collectivity),
         )
 
         with _proposal_statement_timeout():
@@ -1045,19 +1055,28 @@ class ControlPlanWaveService:
 
     @staticmethod
     def eligible_count(
-        control_plan: ControlPlan,
+        user_group: UserGroup,
+        collectivity: GeoZone,
+        control_plan: Optional[ControlPlan],
         criteria: dict,
         user: User,
         request_scoped_user_group: Optional[UserGroup] = None,
     ) -> dict:
-        """What a wave computed now with these criteria would find eligible. Stores
-        nothing: the draft's proposed rows, which a recompute replaces, take no parcel."""
-        if control_plan.control_plan_status != ControlPlanStatus.ACTIVE:
+        """What a wave computed now with these criteria would find eligible, for the plan
+        being prepared or one still to create. Stores nothing: the draft's proposed rows,
+        which a recompute replaces, take no parcel."""
+        if (
+            control_plan is not None
+            and control_plan.control_plan_status != ControlPlanStatus.ACTIVE
+        ):
             raise Conflict(CLOSED_PLAN_MESSAGE)
 
-        user_group = control_plan.user_group
         resolved = resolve_criteria(
-            criteria, user, request_scoped_user_group, user_group
+            criteria,
+            user,
+            request_scoped_user_group,
+            user_group,
+            collectivity_commune_ids(user_group, collectivity),
         )
         with _proposal_statement_timeout():
             candidates, _ = _eligible_parcels(user, user_group, resolved, control_plan)
@@ -1129,7 +1148,11 @@ class ControlPlanWaveService:
                 proposed.annotate(commune_name=F("commune__name")).order_by("rank")
             )
             criteria = resolve_criteria(
-                wave.criteria, user, request_scoped_user_group, user_group
+                wave.criteria,
+                user,
+                request_scoped_user_group,
+                user_group,
+                collectivity_commune_ids(user_group, control_plan.collectivity),
             )
             # the proposal may be days old: what is eligible now decides
             candidates = _collect_candidates(
@@ -1339,7 +1362,11 @@ class ControlPlanParcelService:
 
         user_group = control_plan.user_group
         criteria = resolve_criteria(
-            draft.criteria, user, request_scoped_user_group, user_group
+            draft.criteria,
+            user,
+            request_scoped_user_group,
+            user_group,
+            collectivity_commune_ids(user_group, control_plan.collectivity),
         )
         candidates = _collect_candidates(
             user,
@@ -1508,28 +1535,13 @@ class ControlPlanParcelService:
                 plan_object.detection_object_id: plan_object
                 for plan_object in plan_parcel.control_plan_parcel_objects.all()
             }
-            # left alone when another active plan holds it now
-            claimed_elsewhere = set(
-                ControlPlanParcelObject.objects.filter(
-                    detection_object_id__in=plan_objects.keys(),
-                    control_plan_parcel__control_plan_parcel_status=ControlPlanParcelStatus.PLANNED,
-                    control_plan_parcel__control_plan__control_plan_status=ControlPlanStatus.ACTIVE,
-                    control_plan_parcel__control_plan__deleted=False,
-                )
-                .exclude(control_plan_parcel=plan_parcel)
-                .values_list("detection_object_id", flat=True)
-            )
             # the current detection: after a new imagery import it is a newer row that
             # inherited « À contrôler »
             detections = list(
-                current_detections().filter(
-                    detection_object_id__in=[
-                        object_id
-                        for object_id in plan_objects
-                        if object_id not in claimed_elsewhere
-                    ]
-                )
+                current_detections().filter(detection_object_id__in=plan_objects)
             )
+            # locked before the other plans are read: a validation of another group
+            # switching these objects now is either seen whole or waits
             detection_datas = {
                 detection_data.id: detection_data
                 for detection_data in DetectionData.objects.select_for_update()
@@ -1538,6 +1550,41 @@ class ControlPlanParcelService:
                 )
                 .order_by("id")
             }
+            # left alone when another active plan holds it now
+            holders = list(
+                ControlPlanParcelObject.objects.filter(
+                    detection_object_id__in=plan_objects.keys(),
+                    control_plan_parcel__control_plan_parcel_status=ControlPlanParcelStatus.PLANNED,
+                    control_plan_parcel__control_plan__control_plan_status=ControlPlanStatus.ACTIVE,
+                    control_plan_parcel__control_plan__deleted=False,
+                ).exclude(control_plan_parcel=plan_parcel)
+            )
+            claimed_elsewhere = {holder.detection_object_id for holder in holders}
+            # a plan that took the object once this one had switched it found it « À
+            # contrôler »: it now restores what this plan would have
+            handed_over = []
+            for holder in holders:
+                plan_object = plan_objects[holder.detection_object_id]
+                if (
+                    holder.previous_control_status == DetectionControlStatus.TO_CONTROL
+                    and plan_object.previous_control_status
+                    != DetectionControlStatus.TO_CONTROL
+                ):
+                    holder.previous_control_status = plan_object.previous_control_status
+                    holder.previous_validation_status = (
+                        plan_object.previous_validation_status
+                    )
+                    handed_over.append(holder)
+            if handed_over:
+                ControlPlanParcelObject.objects.bulk_update(
+                    handed_over,
+                    ["previous_control_status", "previous_validation_status"],
+                )
+            detections = [
+                detection
+                for detection in detections
+                if detection.detection_object_id not in claimed_elsewhere
+            ]
 
             now = timezone.now()
             detections_to_check = []
@@ -1618,11 +1665,13 @@ class ControlPlanParcelService:
             user_group = UserGroup.objects.select_for_update(no_key=True).get(
                 pk=control_plan.user_group_id
             )
-            if not territory_communes(user_group).filter(id=parcel.commune_id).exists():
+            if parcel.commune_id not in collectivity_commune_ids(
+                user_group, control_plan.collectivity
+            ):
                 raise ValidationError(
                     {
                         "parcel_uuid": [
-                            "Cette parcelle n'est pas sur le territoire du groupe"
+                            "Cette parcelle n'est pas dans la collectivité du plan"
                         ]
                     }
                 )
@@ -1800,10 +1849,39 @@ class ControlPlanParcelService:
 # ----------------------------------------------------------------------- plans
 
 
+class CollectivityTaken(Conflict):
+    """The group runs a plan on this collectivity already: its uuid leads to it."""
+
+    def __init__(self, control_plan: ControlPlan):
+        super().__init__(
+            {
+                "detail": f"Votre groupe a déjà un plan de contrôle en cours sur cette collectivité : « {control_plan.name} »",
+                "control_plan_uuid": str(control_plan.uuid),
+            }
+        )
+
+
+def _active_plan_on(
+    user_group: UserGroup, collectivity: GeoZone, exclude_pk: Optional[int] = None
+) -> Optional[ControlPlan]:
+    plans = ControlPlan.objects.filter(
+        user_group=user_group,
+        collectivity=collectivity,
+        control_plan_status=ControlPlanStatus.ACTIVE,
+        deleted=False,
+    )
+    if exclude_pk is not None:
+        plans = plans.exclude(pk=exclude_pk)
+    return plans.first()
+
+
 class ControlPlanService:
     @staticmethod
     def create(
-        user_group: UserGroup, user: User, name: Optional[str] = None
+        user_group: UserGroup,
+        collectivity: GeoZone,
+        user: User,
+        name: Optional[str] = None,
     ) -> ControlPlan:
         # a wave needs at least one: the plan could never be computed
         if not group_zones(user_group).exists():
@@ -1818,31 +1896,70 @@ class ControlPlanService:
         with transaction.atomic():
             # two members creating at once: the second one waits, then finds the first plan
             UserGroup.objects.select_for_update(no_key=True).get(pk=user_group.pk)
-            if ControlPlan.objects.filter(
-                user_group=user_group,
-                control_plan_status=ControlPlanStatus.ACTIVE,
-                deleted=False,
-            ).exists():
-                raise Conflict(
-                    "Votre groupe a déjà un plan de contrôle en cours : clôturez-le avant d'en créer un autre"
-                )
+            existing = _active_plan_on(user_group, collectivity)
+            if existing is not None:
+                raise CollectivityTaken(existing)
 
             return ControlPlan.objects.create(
                 user_group=user_group,
-                name=name or ControlPlanService._default_name(user_group),
+                collectivity=collectivity,
+                name=name or ControlPlanService._default_name(user_group, collectivity),
                 created_by=user,
             )
 
     @staticmethod
-    def _default_name(user_group: UserGroup) -> str:
-        """« Plan de contrôle 2026 », then « Plan de contrôle 2026 (2) »: the closed plans
-        of a same year are told apart by their name alone where they are cited."""
-        base = f"Plan de contrôle {timezone.localdate().year}"
-        taken = set(
-            ControlPlan.objects.filter(
-                user_group=user_group, deleted=False, name__startswith=base
-            ).values_list("name", flat=True)
+    def change_collectivity(
+        control_plan: ControlPlan, collectivity: GeoZone
+    ) -> ControlPlan:
+        """Until its first wave is validated, a plan may move to another collectivity: what
+        it held of the previous one (the draft, its exclusions) goes."""
+        with transaction.atomic():
+            control_plan = _lock_active_plan(control_plan.pk)
+            if control_plan.collectivity_id == collectivity.id:
+                return control_plan
+            if control_plan.waves.filter(
+                control_plan_wave_status=ControlPlanWaveStatus.VALIDATED
+            ).exists():
+                raise Conflict(
+                    "Ce plan de contrôle est validé : sa collectivité ne change plus"
+                )
+            UserGroup.objects.select_for_update(no_key=True).get(
+                pk=control_plan.user_group_id
+            )
+            existing = _active_plan_on(
+                control_plan.user_group, collectivity, exclude_pk=control_plan.pk
+            )
+            if existing is not None:
+                raise CollectivityTaken(existing)
+
+            for draft in control_plan.waves.filter(
+                control_plan_wave_status=ControlPlanWaveStatus.DRAFT
+            ):
+                ControlPlanWaveService._drop_draft(draft)
+            ControlPlanParcel.objects.filter(control_plan=control_plan).delete()
+
+            control_plan.collectivity = collectivity
+            control_plan.name = ControlPlanService._default_name(
+                control_plan.user_group, collectivity, exclude_pk=control_plan.pk
+            )
+            control_plan.save()
+
+        return control_plan
+
+    @staticmethod
+    def _default_name(
+        user_group: UserGroup, collectivity: GeoZone, exclude_pk: Optional[int] = None
+    ) -> str:
+        """« Plan de contrôle Bédarieux 2026 », then « … (2) »: a group runs several, the
+        closed plans of a same collectivity and year are told apart by their name alone
+        where they are cited."""
+        base = f"Plan de contrôle {collectivity.name} {timezone.localdate().year}"
+        taken = ControlPlan.objects.filter(
+            user_group=user_group, deleted=False, name__startswith=base
         )
+        if exclude_pk is not None:
+            taken = taken.exclude(pk=exclude_pk)
+        taken = set(taken.values_list("name", flat=True))
         name, number = base, 1
         while name in taken:
             number += 1
@@ -1924,15 +2041,34 @@ class ControlPlanService:
         }
 
     @staticmethod
-    def groups(permission: ControlPlanPermission) -> List[dict]:
-        user_groups = list(permission.accessible_groups().order_by("name"))
-        active_plan_uuids = dict(
+    def active_plans_by_group(user_groups) -> Dict[int, List[dict]]:
+        plans_by_group = defaultdict(list)
+        for control_plan in (
             ControlPlan.objects.filter(
                 user_group__in=user_groups,
                 control_plan_status=ControlPlanStatus.ACTIVE,
                 deleted=False,
-            ).values_list("user_group_id", "uuid")
-        )
+            )
+            .select_related("collectivity")
+            .order_by("collectivity__name", "id")
+        ):
+            plans_by_group[control_plan.user_group_id].append(
+                {
+                    "uuid": control_plan.uuid,
+                    "name": control_plan.name,
+                    "collectivity": (
+                        serialize_collectivity(control_plan.collectivity)
+                        if control_plan.collectivity
+                        else None
+                    ),
+                }
+            )
+        return plans_by_group
+
+    @staticmethod
+    def groups(permission: ControlPlanPermission) -> List[dict]:
+        user_groups = list(permission.accessible_groups().order_by("name"))
+        plans_by_group = ControlPlanService.active_plans_by_group(user_groups)
 
         return [
             {
@@ -1940,60 +2076,152 @@ class ControlPlanService:
                 "name": user_group.name,
                 "user_group_type": user_group.user_group_type,
                 "can_edit": permission.can_edit(user_group),
-                "active_control_plan_uuid": active_plan_uuids.get(user_group.id),
+                "active_control_plans": plans_by_group.get(user_group.id, []),
             }
             for user_group in user_groups
+        ]
+
+    @staticmethod
+    def collectivities(
+        user_group: UserGroup, q: str = "", uuid: Optional[str] = None, limit: int = 20
+    ) -> List[dict]:
+        """The EPCIs and communes of the group's territory a plan may run on, matching `q`
+        (name or code) or `uuid`, EPCIs first, each with the group's plan running on it."""
+        commune_ids = territory_communes(user_group).values("id")
+        communes = GeoCommune.objects.filter(id__in=commune_ids, deleted=False)
+        epcis = GeoEpci.objects.filter(
+            id__in=GeoCommune.objects.filter(id__in=commune_ids).values("epci_id"),
+            deleted=False,
+        )
+        if uuid:
+            communes = communes.filter(uuid=uuid)
+            epcis = epcis.filter(uuid=uuid)
+        q = (q or "").strip()
+        if q:
+            normalized = normalize(q)
+            communes = communes.filter(
+                Q(name_normalized__icontains=normalized) | Q(iso_code__startswith=q)
+            )
+            epcis = epcis.filter(
+                Q(name_normalized__icontains=normalized) | Q(siren_code__startswith=q)
+            )
+
+        zones = [
+            *epcis.order_by("name", "id").defer("geometry")[:limit],
+            *communes.order_by("name", "id").defer("geometry")[:limit],
+        ][:limit]
+        active_plans = {
+            collectivity_id: (uuid, name)
+            for collectivity_id, uuid, name in ControlPlan.objects.filter(
+                user_group=user_group,
+                collectivity_id__in=[zone.id for zone in zones],
+                control_plan_status=ControlPlanStatus.ACTIVE,
+                deleted=False,
+            ).values_list("collectivity_id", "uuid", "name")
+        }
+
+        return [
+            {
+                "uuid": zone.uuid,
+                "name": zone.name,
+                "code": (
+                    zone.iso_code if isinstance(zone, GeoCommune) else zone.siren_code
+                ),
+                "geo_zone_type": (
+                    GeoZoneType.COMMUNE
+                    if isinstance(zone, GeoCommune)
+                    else GeoZoneType.EPCI
+                ),
+                "active_control_plan": (
+                    {"uuid": active_plans[zone.id][0], "name": active_plans[zone.id][1]}
+                    if zone.id in active_plans
+                    else None
+                ),
+            }
+            for zone in zones
         ]
 
     @staticmethod
     def object_status(
         permission: ControlPlanPermission, detection_object: DetectionObject
     ) -> List[dict]:
-        """Where an object stands in the active plan of each group of the caller whose
-        territory holds it."""
-        commune_ids = [
-            commune_id
-            for commune_id in (
-                detection_object.commune_id,
-                detection_object.parcel.commune_id if detection_object.parcel else None,
-            )
-            if commune_id
-        ]
-        if not commune_ids:
+        """Where an object stands in each active plan of the caller's groups covering its
+        parcel's commune (by the commune or its EPCI). A group whose territory holds it
+        but runs no plan there gets one entry without a plan."""
+        # the parcel decides: a plan takes parcels of its collectivity
+        commune_id = (
+            detection_object.parcel.commune_id
+            if detection_object.parcel
+            else detection_object.commune_id
+        )
+        if not commune_id:
+            return []
+        commune = (
+            GeoCommune.objects.filter(id=commune_id)
+            .defer("geometry")
+            .select_related(None)
+            .first()
+        )
+        if commune is None:
             return []
 
         statuses = []
         for user_group in permission.accessible_groups().order_by("name", "id"):
-            if not territory_communes(user_group).filter(id__in=commune_ids).exists():
+            if not territory_communes(user_group).filter(id=commune_id).exists():
                 continue
 
-            control_plan = ControlPlan.objects.filter(
-                user_group=user_group,
-                control_plan_status=ControlPlanStatus.ACTIVE,
-                deleted=False,
-            ).first()
             can_edit = permission.can_edit(user_group)
-            state, plannable_objects_count = ControlPlanService._object_state(
-                permission, user_group, control_plan, detection_object, can_edit
+            group = {
+                "uuid": user_group.uuid,
+                "name": user_group.name,
+                "user_group_type": user_group.user_group_type,
+            }
+            control_plans = list(
+                ControlPlan.objects.filter(
+                    user_group=user_group,
+                    control_plan_status=ControlPlanStatus.ACTIVE,
+                    deleted=False,
+                )
+                .filter(
+                    Q(collectivity_id=commune_id)
+                    | Q(collectivity_id=commune.epci_id, collectivity__isnull=False)
+                )
+                .select_related("collectivity")
+                .order_by("collectivity__name", "id")
             )
-            statuses.append(
-                {
-                    "user_group": {
-                        "uuid": user_group.uuid,
-                        "name": user_group.name,
-                        "user_group_type": user_group.user_group_type,
-                    },
-                    "can_edit": can_edit,
-                    "control_plan": (
-                        {"uuid": control_plan.uuid, "name": control_plan.name}
-                        if control_plan
-                        else None
-                    ),
-                    "state": state,
-                    # what adding the parcel would set « À contrôler », when it can be
-                    "plannable_objects_count": plannable_objects_count,
-                }
-            )
+            for control_plan in control_plans or [None]:
+                state, plannable_objects_count = ControlPlanService._object_state(
+                    permission, user_group, control_plan, detection_object, can_edit
+                )
+                statuses.append(
+                    {
+                        "user_group": group,
+                        "can_edit": can_edit,
+                        "control_plan": (
+                            {
+                                "uuid": control_plan.uuid,
+                                "name": control_plan.name,
+                                "collectivity": (
+                                    serialize_collectivity(control_plan.collectivity)
+                                    if control_plan.collectivity
+                                    else None
+                                ),
+                            }
+                            if control_plan
+                            else None
+                        ),
+                        # NO_PLAN: the commune a new plan would run on
+                        "commune": {
+                            "uuid": commune.uuid,
+                            "name": commune.name,
+                            "code": commune.iso_code,
+                            "geo_zone_type": GeoZoneType.COMMUNE,
+                        },
+                        "state": state,
+                        # what adding the parcel would set « À contrôler », when it can be
+                        "plannable_objects_count": plannable_objects_count,
+                    }
+                )
         return statuses
 
     @staticmethod
@@ -2061,9 +2289,10 @@ class ControlPlanService:
         request_scoped_user_group: Optional[UserGroup],
         user_group: UserGroup,
     ) -> dict:
-        """What the « nettoyage » left: objects still « Non vérifié », and objects with no
-        cadastral parcel (a plan is made of parcels). Defaults of the map filters."""
+        """What the « nettoyage » left: objects still « Non vérifié » that a plan could take
+        (on a cadastral parcel), with the defaults of the map filters."""
         detections = visible_current_detections(user, user_group).filter(
+            detection_object__parcel__isnull=False,
             detection_object__object_type__in=[
                 object_type
                 for object_type, _ in plan_object_types(
@@ -2082,14 +2311,6 @@ class ControlPlanService:
             "custom_zones_count": len(zone_ids),
             "unverified_objects_count": detections.filter(
                 detection_data__detection_validation_status=DetectionValidationStatus.DETECTED_NOT_VERIFIED
-            ).count(),
-            "objects_without_parcel_count": detections.filter(
-                detection_object__parcel__isnull=True,
-                detection_data__detection_validation_status__in=[
-                    DetectionValidationStatus.DETECTED_NOT_VERIFIED,
-                    DetectionValidationStatus.SUSPECT,
-                    DetectionValidationStatus.ILLEGAL,
-                ],
             ).count(),
         }
 
@@ -2142,8 +2363,10 @@ class ControlPlanService:
             "custom_zone_groups": sorted(
                 zone_groups.values(), key=lambda zone_group: zone_group["name"].lower()
             ),
-            "default_perimeter": ControlPlanService.default_perimeter(user_group),
-            "single_commune": ControlPlanService.single_commune(user_group),
+            "default_collectivity": ControlPlanService.default_collectivity(user_group),
+            # the only commune of the territory: the plans have no collectivity to choose
+            "single_collectivity": ControlPlanService.single_commune(user_group)
+            is not None,
         }
 
     @staticmethod
@@ -2158,34 +2381,35 @@ class ControlPlanService:
         return {"uuid": uuid, "name": name, "code": code}
 
     @staticmethod
-    def default_perimeter(user_group: UserGroup) -> dict:
-        """The communes and EPCIs a collectivity group is attached to, which prefill the
-        perimeter of its first wave. Nothing for a DDTM or a group holding a department or a
-        region: its plan starts on the whole territory."""
-        perimeter = {"communes": [], "epcis": []}
-        if user_group.user_group_type == UserGroupType.DDTM:
-            return perimeter
+    def default_collectivity(user_group: UserGroup) -> Optional[dict]:
+        """What a new plan of the group starts on: the only commune of its territory, or
+        the only commune or EPCI a collectivity group is attached to. None for a DDTM or a
+        group holding several."""
+        single = ControlPlanService.single_commune(user_group)
+        if single is None:
+            if user_group.user_group_type == UserGroupType.DDTM:
+                return None
+            zones = list(
+                GeoZone.objects.filter(user_groups=user_group, deleted=False).defer(
+                    "geometry"
+                )[:2]
+            )
+            if len(zones) != 1 or zones[0].geo_zone_type not in COLLECTIVITY_TYPES:
+                return None
+            uuid = zones[0].uuid
+        else:
+            uuid = single["uuid"]
 
-        zones = GeoZone.objects.filter(user_groups=user_group, deleted=False)
-        if zones.filter(
-            geo_zone_type__in=[GeoZoneType.DEPARTMENT, GeoZoneType.REGION]
-        ).exists():
-            return perimeter
-
-        zone_ids = zones.values("id")
-        perimeter["communes"] = [
-            {"uuid": uuid, "name": name, "code": code}
-            for uuid, name, code in GeoCommune.objects.filter(id__in=zone_ids)
-            .order_by("name")
-            .values_list("uuid", "name", "iso_code")
-        ]
-        perimeter["epcis"] = [
-            {"uuid": uuid, "name": name, "code": code}
-            for uuid, name, code in GeoEpci.objects.filter(id__in=zone_ids)
-            .order_by("name")
-            .values_list("uuid", "name", "siren_code")
-        ]
-        return perimeter
+        collectivity = GeoZone.objects.defer("geometry").get(uuid=uuid)
+        active_plan = _active_plan_on(user_group, collectivity)
+        return {
+            **serialize_collectivity(collectivity),
+            "active_control_plan": (
+                {"uuid": active_plan.uuid, "name": active_plan.name}
+                if active_plan
+                else None
+            ),
+        }
 
     @staticmethod
     def out_of_plan_parcels(user: User, control_plan: ControlPlan) -> QuerySet[Parcel]:

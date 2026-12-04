@@ -7,7 +7,7 @@ from core.models.tile_set import TileSetStatus, TileSetType
 # activity statistics can tell them from an agent's own edits.
 CONTROL_PLAN_HISTORY_CHANGE_REASON = "CONTROL_PLAN"
 
-# « Aucun PV sur la parcelle »: an official report and what follows it.
+# « Procédure en cours » on a parcel: an official report and what follows it.
 OFFICIAL_REPORT_CONTROL_STATUSES = [
     DetectionControlStatus.OFFICIAL_REPORT_DRAWN_UP,
     DetectionControlStatus.ADMINISTRATIVE_CONSTRAINT,
@@ -31,9 +31,13 @@ CLOSED_VALIDATION_STATUSES = [
     DetectionValidationStatus.INVALIDATED,
 ]
 
-SELECTABLE_VALIDATION_STATUSES = [
+# The objects a plan takes: to verify or suspect (ILLEGAL is not set any more but still in
+# data: it rides with SUSPECT), with a detection score of DEFAULT_SCORE_MIN or more, not
+# prescribed. Fixed: the agent picks none of them.
+PLAN_VALIDATION_STATUSES = [
     DetectionValidationStatus.DETECTED_NOT_VERIFIED,
     DetectionValidationStatus.SUSPECT,
+    DetectionValidationStatus.ILLEGAL,
 ]
 
 # Tile sets that hold the « current » detection of an object (the most recent one).
@@ -61,6 +65,18 @@ class ControlPlanSort(models.TextChoices):
 
 
 DEFAULT_SORT = ControlPlanSort.OBJECTS_COUNT
+
+
+class ControlPlanParcelCriterion(models.TextChoices):
+    """« Parcelles avec procédure en cours » and « Autorisation d'urbanisme »: whether the
+    parcels holding one are left out, kept alone, or both kept."""
+
+    WITHOUT = "WITHOUT", "WITHOUT"
+    WITH = "WITH", "WITH"
+    ANY = "ANY", "ANY"
+
+
+DEFAULT_PARCEL_CRITERION = ControlPlanParcelCriterion.WITHOUT
 
 # « Bientôt prescrites »: an object's construction is dated from the first millésime it
 # shows on (the latest it can have been built: its prescription may come earlier), and only

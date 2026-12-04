@@ -1,3 +1,6 @@
+from typing import Optional
+from uuid import UUID
+
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.http import Http404
 from rest_framework import status, viewsets
@@ -21,6 +24,7 @@ from core.models.parcel import Parcel
 from core.permissions.control_plan import ControlPlanPermission
 from core.serializers.control_plan import (
     ControlPlanAddParcelInputSerializer,
+    ControlPlanCollectivityOptionSerializer,
     ControlPlanCreateSerializer,
     ControlPlanCriteriaSerializer,
     ControlPlanEligibleCountInputSerializer,
@@ -28,6 +32,7 @@ from core.serializers.control_plan import (
     ControlPlanOutOfPlanParcelSerializer,
     ControlPlanParcelSerializer,
     ControlPlanSerializer,
+    ControlPlanUpdateSerializer,
     ControlPlanValidationResultSerializer,
     ControlPlanWaveInputSerializer,
     ControlPlanWaveSerializer,
@@ -38,8 +43,18 @@ from core.services.control_plan import (
     ControlPlanParcelService,
     ControlPlanService,
     ControlPlanWaveService,
+    resolve_collectivity,
 )
 from core.utils.permissions import ControlPlanFeaturePermission
+
+
+def _parse_uuid(value) -> Optional[str]:
+    if not value:
+        return None
+    try:
+        return str(UUID(str(value)))
+    except ValueError:
+        raise ValidationError({"collectivityUuid": "Identifiant invalide"})
 
 
 class ControlPlanPagination(LimitOffsetPagination):
@@ -95,9 +110,15 @@ class ControlPlanViewSet(ControlPlanViewSetMixin):
     def get_queryset(self):
         return (
             self.control_plan_permission.plans()
-            .select_related("user_group")
+            .select_related("user_group", "collectivity")
             .order_by("-created_at", "-id")
         )
+
+    def _get_group_param(self, request):
+        user_group_uuid = request.query_params.get("userGroupUuid")
+        if not user_group_uuid:
+            raise ValidationError({"userGroupUuid": "Ce paramètre est requis"})
+        return self.control_plan_permission.get_group(user_group_uuid)
 
     def list(self, request):
         queryset = self.get_queryset()
@@ -127,12 +148,29 @@ class ControlPlanViewSet(ControlPlanViewSetMixin):
         user_group = self.control_plan_permission.get_group(data["user_group_uuid"])
         self.control_plan_permission.validate_edit(user_group)
         control_plan = ControlPlanService.create(
-            user_group=user_group, name=data.get("name"), user=request.user
+            user_group=user_group,
+            collectivity=resolve_collectivity(user_group, data["collectivity_uuid"]),
+            name=data.get("name"),
+            user=request.user,
         )
 
         return Response(
             self.get_serializer(control_plan).data, status=status.HTTP_201_CREATED
         )
+
+    def partial_update(self, request, uuid=None):
+        control_plan = self.get_object()
+        self.control_plan_permission.validate_edit(control_plan.user_group)
+
+        serializer = ControlPlanUpdateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        control_plan = ControlPlanService.change_collectivity(
+            control_plan,
+            resolve_collectivity(
+                control_plan.user_group, serializer.validated_data["collectivity_uuid"]
+            ),
+        )
+        return Response(self.get_serializer(control_plan).data)
 
     def destroy(self, request, uuid=None):
         control_plan = self.get_object()
@@ -147,22 +185,49 @@ class ControlPlanViewSet(ControlPlanViewSetMixin):
         control_plan = ControlPlanService.close(control_plan, user=request.user)
         return Response(self.get_serializer(control_plan).data)
 
-    @action(methods=["post"], detail=True, url_path="eligible-count")
-    def eligible_count(self, request, uuid=None):
-        control_plan = self.get_object()
-        self.control_plan_permission.validate_edit(control_plan.user_group)
-
+    @action(methods=["post"], detail=False, url_path="eligible-count")
+    def eligible_count(self, request):
         serializer = ControlPlanEligibleCountInputSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        user_group = self.control_plan_permission.get_group(data["user_group_uuid"])
+        self.control_plan_permission.validate_edit(user_group)
+        control_plan = None
+        if data.get("control_plan_uuid"):
+            control_plan = self._get_plan(data["control_plan_uuid"])
+            if control_plan.user_group_id != user_group.id:
+                raise ValidationError(
+                    {"controlPlanUuid": "Ce plan n'est pas celui de ce groupe"}
+                )
+
         return Response(
             ControlPlanWaveService.eligible_count(
-                control_plan,
-                criteria=ControlPlanCriteriaSerializer.to_storage(
-                    serializer.validated_data["criteria"]
+                user_group=user_group,
+                collectivity=resolve_collectivity(
+                    user_group, data["collectivity_uuid"]
                 ),
+                control_plan=control_plan,
+                criteria=ControlPlanCriteriaSerializer.to_storage(data["criteria"]),
                 user=request.user,
                 request_scoped_user_group=self.scoped_user_group,
             )
+        )
+
+    @action(methods=["get"], detail=False)
+    def collectivities(self, request):
+        """The communes and EPCIs a plan of the group may run on, each with the group's
+        plan running on it."""
+        user_group = self._get_group_param(request)
+        return Response(
+            ControlPlanCollectivityOptionSerializer(
+                ControlPlanService.collectivities(
+                    user_group,
+                    q=request.query_params.get("q", ""),
+                    uuid=_parse_uuid(request.query_params.get("collectivityUuid")),
+                ),
+                many=True,
+            ).data
         )
 
     @action(methods=["get"], detail=False)
@@ -238,11 +303,7 @@ class ControlPlanViewSet(ControlPlanViewSetMixin):
 
     @action(methods=["get"], detail=False)
     def prerequisites(self, request):
-        user_group_uuid = request.query_params.get("userGroupUuid")
-        if not user_group_uuid:
-            raise ValidationError({"userGroupUuid": "Ce paramètre est requis"})
-
-        user_group = self.control_plan_permission.get_group(user_group_uuid)
+        user_group = self._get_group_param(request)
         return Response(
             ControlPlanService.prerequisites(
                 user=request.user,
@@ -251,14 +312,13 @@ class ControlPlanViewSet(ControlPlanViewSetMixin):
             )
         )
 
-    @action(methods=["get"], detail=True, url_path="criteria-options")
-    def criteria_options(self, request, uuid=None):
-        control_plan = self.get_object()
+    @action(methods=["get"], detail=False, url_path="criteria-options")
+    def criteria_options(self, request):
         return Response(
             ControlPlanService.criteria_options(
                 user=request.user,
                 request_scoped_user_group=self.scoped_user_group,
-                user_group=control_plan.user_group,
+                user_group=self._get_group_param(request),
             )
         )
 

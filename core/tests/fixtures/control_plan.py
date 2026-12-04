@@ -161,12 +161,20 @@ class ControlPlanTestCase(BaseAPITestCase):
             **overrides,
         }
 
-    def create_plan(self, user=None, user_group=None, name="Plan de contrôle 2026"):
+    def create_plan(
+        self,
+        user=None,
+        user_group=None,
+        name="Plan de contrôle 2026",
+        collectivity=None,
+    ):
+        """On Montpellier unless told otherwise: make_parcel's default commune."""
         self.authenticate_user(user or self.writer)
         response = self.client.post(
             PLAN_URL,
             {
                 "userGroupUuid": str((user_group or self.group).uuid),
+                "collectivityUuid": str((collectivity or self.montpellier).uuid),
                 **({"name": name} if name else {}),
             },
             format="json",
@@ -175,8 +183,8 @@ class ControlPlanTestCase(BaseAPITestCase):
         return response.json()
 
     def create_other_group(self, name="Commune plan"):
-        """A second flagged group on the same territory and zones, the writer in it: a
-        group runs one plan at a time, two plans at once belong to two groups."""
+        """A second flagged group on the same territory and zones, the writer in it: two
+        groups may each run a plan on the same collectivity."""
         user_group = create_user_group(name=name, geo_zones=[self.herault])
         user_group.feature_flags = [FeatureFlag.PLAN_DE_CONTROLE]
         user_group.save()
@@ -212,9 +220,12 @@ class ControlPlanTestCase(BaseAPITestCase):
         parcels_count=10,
         name="Plan de contrôle 2026",
         user_group=None,
+        collectivity=None,
         **criteria,
     ):
-        plan = self.create_plan(name=name, user_group=user_group)
+        plan = self.create_plan(
+            name=name, user_group=user_group, collectivity=collectivity
+        )
         wave = self.create_wave(plan["uuid"], parcels_count=parcels_count, **criteria)
         self.assertEqual(wave.status_code, 201, wave.content)
         response = self.client.post(f"{WAVE_URL}{wave.json()['uuid']}/validate/")
