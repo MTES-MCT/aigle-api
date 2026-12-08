@@ -97,10 +97,18 @@ class DetectionObjectService:
         if not detection_object.detections.exists():
             return []
 
+        # an object gone from the latest millésime opens on its last detection, wherever
+        # that falls among the previews
+        last_detection = max(
+            detection_object.detections.all(),
+            key=lambda detection: (detection.tile_set.date, detection.id),
+        )
+
         return TileSetPermission(
             user=user, scoped_user_group=scoped_user_group
         ).get_previews(
             filter_tile_set_intersects_geometry=detection_object.detections.first().geometry,
+            include_tile_set_id=last_detection.tile_set_id,
         )
 
     @staticmethod

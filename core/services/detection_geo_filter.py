@@ -1,8 +1,9 @@
 from typing import List, Optional
 from django.contrib.gis.geos import Polygon
-from django.db.models import QuerySet
+from django.db.models import BooleanField, Case, Q, QuerySet, Value, When
 
 from core.constants.geo import SRID
+from core.models.geo_commune import GeoCommune
 from core.models.tile_set import TileSetType, TileSetStatus
 from core.permissions.user import UserPermission
 from core.permissions.tile_set import TileSetPermission
@@ -10,6 +11,15 @@ from core.repository.detection import (
     DetectionRepository,
     RepoFilterCustomZone,
     RepoFilterInterfaceDrawn,
+)
+from core.services.detection_evolution import (
+    DEFAULT_DETECTION_EVOLUTIONS,
+    DetectionEvolution,
+    MillesimeTimeline,
+    communes_levels,
+    disappeared_detections_q,
+    new_detections_q,
+    parse_evolutions,
 )
 from core.services.control_plan_filter import (
     CONTROL_PLAN_UUID_PARAM,
@@ -95,7 +105,68 @@ class DetectionGeoFilterService:
         if not detection_tilesets_filter:
             return queryset.none()
 
-        return queryset.filter(detection_tilesets_filter)
+        evolutions = parse_evolutions(filter_params.get("evolutions"))
+        if evolutions == DEFAULT_DETECTION_EVOLUTIONS:
+            return queryset.filter(detection_tilesets_filter)
+
+        return self._filter_by_evolutions(
+            queryset,
+            evolutions=evolutions,
+            last_detections_q=detection_tilesets_filter,
+            geometry_accessible=geometry_accessible,
+            tile_sets_uuids=tile_sets_uuids,
+        )
+
+    def _filter_by_evolutions(
+        self,
+        queryset: QuerySet,
+        evolutions,
+        last_detections_q,
+        geometry_accessible,
+        tile_sets_uuids: List[str],
+    ) -> QuerySet:
+        if not evolutions:
+            return queryset.none()
+
+        timeline = MillesimeTimeline(
+            user=self.user,
+            scoped_user_group=self.scoped_user_group,
+            tile_sets_uuids=tile_sets_uuids,
+        )
+        communes = communes_levels(
+            GeoCommune.objects.filter(geometry__intersects=geometry_accessible)
+        )
+
+        wheres = []
+        if {DetectionEvolution.KNOWN, DetectionEvolution.NEW} <= evolutions:
+            wheres.append(last_detections_q)
+        elif DetectionEvolution.NEW in evolutions:
+            wheres.append(last_detections_q & new_detections_q(timeline, communes))
+        elif DetectionEvolution.KNOWN in evolutions:
+            wheres.append(last_detections_q & ~new_detections_q(timeline, communes))
+
+        disappeared_q = None
+        if DetectionEvolution.DISAPPEARED in evolutions:
+            disappeared_q = disappeared_detections_q(timeline, communes) & Q(
+                geometry__intersects=geometry_accessible
+            )
+            wheres.append(disappeared_q)
+
+        combined = wheres[0]
+        for where in wheres[1:]:
+            combined |= where
+        queryset = queryset.filter(combined)
+
+        if disappeared_q is not None:
+            queryset = queryset.annotate(
+                disappeared=Case(
+                    When(disappeared_q, then=Value(True)),
+                    default=Value(False),
+                    output_field=BooleanField(),
+                )
+            )
+
+        return queryset
 
     def _build_polygon_from_bbox(self, filter_params: dict) -> Optional[Polygon]:
         ne_lat = filter_params.get("neLat")

@@ -34,6 +34,7 @@ class DetectionMinimalSerializer(
             "detection_prescription_status",
             "detection_object_uuid",
             "tile_set_type",
+            "disappeared",
         ]
 
     object_type_uuid = serializers.CharField(source="detection_object.object_type.uuid")
@@ -54,6 +55,11 @@ class DetectionMinimalSerializer(
     )
     detection_object_uuid = serializers.CharField(source="detection_object.uuid")
     tile_set_type = serializers.CharField(source="tile_set.tile_set_type")
+    # annotated by the map filter when the disappeared objects are asked for
+    disappeared = serializers.SerializerMethodField()
+
+    def get_disappeared(self, obj: Detection) -> bool:
+        return bool(getattr(obj, "disappeared", False))
 
 
 class DetectionSerializer(UuidTimestampedModelSerializerMixin):

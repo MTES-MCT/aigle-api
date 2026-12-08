@@ -97,9 +97,11 @@ class DetectionObjectDetailSerializer(DetectionObjectSerializer):
             "user_group_rights",
             "geo_custom_zones",
             "user_group_last_update",
+            "evolution",
         ]
 
     detections = serializers.SerializerMethodField()
+    evolution = serializers.SerializerMethodField()
     tile_sets = serializers.SerializerMethodField()
     user_group_rights = serializers.SerializerMethodField()
     parcel = ParcelSerializer(read_only=True)
@@ -178,6 +180,23 @@ class DetectionObjectDetailSerializer(DetectionObjectSerializer):
             detection_object=obj,
             user=user,
             scoped_user_group=scoped_user_group,
+        )
+
+    def get_evolution(self, obj: DetectionObject):
+        from core.services.detection_evolution import (
+            DetectionEvolutionService,
+            MillesimeTimeline,
+        )
+
+        # the user's millésimes, read once for every object of a list (detail=true)
+        if "millesime_timeline" not in self.context:
+            self.context["millesime_timeline"] = MillesimeTimeline(
+                user=self.context["request"].user,
+                scoped_user_group=self.context.get("scoped_user_group"),
+            )
+
+        return DetectionEvolutionService.get_object_evolution(
+            detection_object=obj, timeline=self.context["millesime_timeline"]
         )
 
 
