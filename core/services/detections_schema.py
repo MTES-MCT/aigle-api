@@ -400,6 +400,7 @@ class DetectionsSchemaService:
             "batch_tiles_url",
             "geozone_id",
             "run_id",
+            "src_image_year",
         ]
         with connection.cursor() as cursor:
             cursor.execute(
@@ -411,7 +412,7 @@ class DetectionsSchemaService:
 
             cursor.execute(
                 f"SELECT b.id, b.batch_name, b.created_at, b.batch_tiles_url, "
-                f"r.geozone_id, b.run_id FROM {SCHEMA}.batch b "
+                f"r.geozone_id, b.run_id, r.src_image_year FROM {SCHEMA}.batch b "
                 f"LEFT JOIN {SCHEMA}.run r ON r.id = b.run_id {where_sql} "
                 "ORDER BY b.created_at DESC NULLS LAST, b.id DESC LIMIT %s OFFSET %s",
                 [*params, limit, offset],

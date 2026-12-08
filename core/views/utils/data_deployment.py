@@ -83,6 +83,23 @@ def _parse_uuid(value):
         return None
 
 
+def _parse_year(request):
+    """Optional body `year`: the imagery year an admin gives a batch to deploy. Absent or
+    null = the year of the batch's run; anything but an integer is a 400 (its range is
+    checked by the service, with the run's year)."""
+    value = request.data.get("year")
+    if value is None:
+        return None
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            pass
+    raise BadRequest("year must be an integer")
+
+
 def _parse_id_list(value):
     """Absent / non-list -> None = deploy all. A JSON list -> its parseable ints (an
     empty list stays [] = deploy none). The parser camelizes, so the body's `batchIds`
@@ -130,6 +147,8 @@ def _serialize_batch(batch, deploy_status):
         "name": batch["batch_name"],
         "created_at": batch["created_at"],
         "tiles_url": batch_tiles_url_to_xyz(batch["batch_tiles_url"]),
+        # the imagery year of its run, the default of the one it is deployed with
+        "year": batch["src_image_year"],
         "deploy_status": deploy_status,
     }
 
@@ -442,10 +461,11 @@ def run_endpoint(request, geozone_id):
 @permission_classes([SuperAdminRolePermission])
 def run_batch_endpoint(request, geozone_id, batch_id):
     """Deploy a single batch (a new millesime) onto an already-deployed geozone:
-    create the batch's TileSet and queue its detections import."""
+    create the batch's TileSet and queue its detections import. Optional body `year`
+    replaces the imagery year of the batch's run."""
     try:
         result = DataDeploymentService.run_batch_deployment(
-            geozone_id=geozone_id, batch_id=batch_id
+            geozone_id=geozone_id, batch_id=batch_id, year=_parse_year(request)
         )
     except (ValueError, BadRequest) as error:
         return Response({"detail": str(error)}, status=400)
@@ -457,13 +477,13 @@ def run_batch_endpoint(request, geozone_id, batch_id):
 def run_batch_on_geozone_endpoint(request, batch_id):
     """Deploy a single batch onto the collectivity given in the body (`geozoneUuid`)
     instead of the geozone of its run: picked by the admin when the run has none, or to
-    override it."""
+    override it. Optional body `year`, as run_batch_endpoint."""
     geozone_uuid = _parse_uuid(request.data.get("geozone_uuid"))
     if geozone_uuid is None:
         return Response({"detail": "A valid geozoneUuid is required"}, status=400)
     try:
         result = DataDeploymentService.run_batch_deployment_on_geozone(
-            geozone_uuid=geozone_uuid, batch_id=batch_id
+            geozone_uuid=geozone_uuid, batch_id=batch_id, year=_parse_year(request)
         )
     except (ValueError, BadRequest) as error:
         return Response({"detail": str(error)}, status=400)
