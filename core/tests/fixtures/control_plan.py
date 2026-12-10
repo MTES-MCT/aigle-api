@@ -1,4 +1,4 @@
-"""A DDTM group of the Hérault with the PLAN_DE_CONTROLE flag, two imagery years and two
+"""A DDTM group of the Hérault, two imagery years and two
 zones à enjeux, to exercise the control plans."""
 
 from datetime import date
@@ -17,7 +17,7 @@ from core.models.object_type_category import (
     ObjectTypeCategoryObjectType,
     ObjectTypeCategoryObjectTypeStatus,
 )
-from core.models.user_group import FeatureFlag, UserGroupRight, UserUserGroup
+from core.models.user_group import UserGroupRight, UserUserGroup
 from core.tests.base import BaseAPITestCase
 from core.tests.fixtures.detection_data import (
     create_detection,
@@ -79,8 +79,6 @@ class ControlPlanTestCase(BaseAPITestCase):
         )
 
         self.group = create_user_group(name="DDTM 34 plan", geo_zones=[self.herault])
-        self.group.feature_flags = [FeatureFlag.PLAN_DE_CONTROLE]
-        self.group.save()
         self.group.object_type_categories.add(self.category)
         self.group.geo_custom_zones.add(self.zone_a, self.zone_b)
 
@@ -183,11 +181,9 @@ class ControlPlanTestCase(BaseAPITestCase):
         return response.json()
 
     def create_other_group(self, name="Commune plan"):
-        """A second flagged group on the same territory and zones, the writer in it: two
+        """A second group on the same territory and zones, the writer in it: two
         groups may each run a plan on the same collectivity."""
         user_group = create_user_group(name=name, geo_zones=[self.herault])
-        user_group.feature_flags = [FeatureFlag.PLAN_DE_CONTROLE]
-        user_group.save()
         user_group.object_type_categories.add(self.category)
         user_group.geo_custom_zones.add(self.zone_a, self.zone_b)
         add_user_to_group(self.writer, user_group)

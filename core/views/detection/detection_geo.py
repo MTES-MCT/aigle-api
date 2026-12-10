@@ -18,6 +18,7 @@ from core.permissions.detection import DetectionPermission
 from core.repository.detection import (
     RepoFilterInterfaceDrawn,
 )
+from core.services.detection_evolution import DetectionEvolution
 from core.serializers.detection import (
     DetectionDetailSerializer,
     DetectionInputSerializer,
@@ -67,6 +68,13 @@ class DetectionGeoFilter(FilterSet):
         method="pass_",
     )
     controlPlan = ChoiceFilter(choices=BOOLEAN_CHOICES, method="pass_")
+    # read by DetectionGeoFilterService: KNOWN,NEW when absent
+    evolutions = ChoiceInFilter(
+        choices=[
+            (evolution.value, evolution.value) for evolution in DetectionEvolution
+        ],
+        method="pass_",
+    )
 
     def pass_(self, queryset, name, value):  # noqa: ARG002
         return queryset

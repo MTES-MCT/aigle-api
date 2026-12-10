@@ -37,6 +37,18 @@ def batch_tiles_url_to_xyz(batch_tiles_url: Optional[str]) -> Optional[str]:
     return f"{TILES_BASE_URL}{path}/{{z}}/{{x}}/{{y}}.webp"
 
 
+def _undeployable_reason(batch: Dict[str, Any]) -> Optional[str]:
+    """Why a batch can't get a TileSet (a tiles url and a plausible imagery year), or None."""
+    if not batch_tiles_url_to_xyz(batch["batch_tiles_url"]):
+        return "missing tiles url"
+    year = batch["src_image_year"]
+    if year is None:
+        return "missing imagery year"
+    if not MIN_IMAGERY_YEAR <= year <= MAX_IMAGERY_YEAR:
+        return f"imagery year {year} outside {MIN_IMAGERY_YEAR}-{MAX_IMAGERY_YEAR}"
+    return None
+
+
 def _run_command(command_name: str, parameters: Dict[str, Any]) -> Dict[str, str]:
     """Queue one command on the sequential_commands queue, return its trace record."""
     return {
@@ -256,13 +268,15 @@ class DataDeploymentService:
         }
 
     @staticmethod
-    def run_batch_deployment(geozone_id: int, batch_id: int) -> Dict[str, Any]:
+    def run_batch_deployment(
+        geozone_id: int, batch_id: int, year: Optional[int] = None
+    ) -> Dict[str, Any]:
         """Deploy a single batch (a new imagery millesime) onto an already-deployed
         geozone: create the batch's TileSet, (re)create the geozone's tiles, queue its
         detections import and the geozone's overlap report, then refresh sitadel for the
         department (building permits gain new millesimes too). create_tile is idempotent, so re-running is safe. The other
         department-wide steps (custom zones, parcels, user group) are year-independent and
-        already done by the initial geozone deploy."""
+        already done by the initial geozone deploy. `year`, see _deploy_batch."""
         geo_zone = GeoZone.objects.filter(id=geozone_id).first()
         if geo_zone is None:
             raise ValueError(f"Geozone {geozone_id} not found")
@@ -278,11 +292,11 @@ class DataDeploymentService:
         if batch is None:
             raise ValueError(f"Batch {batch_id} not found for geozone {geozone_id}")
 
-        return DataDeploymentService._deploy_batch(geo_zone, batch)
+        return DataDeploymentService._deploy_batch(geo_zone, batch, year)
 
     @staticmethod
     def run_batch_deployment_on_geozone(
-        geozone_uuid: UUID, batch_id: int
+        geozone_uuid: UUID, batch_id: int, year: Optional[int] = None
     ) -> Dict[str, Any]:
         """Same as run_batch_deployment, onto a collectivity picked by the admin instead
         of the geozone of the batch's run: when the run has none, or to override it."""
@@ -294,10 +308,22 @@ class DataDeploymentService:
         if batch is None:
             raise ValueError(f"Batch {batch_id} not found")
 
-        return DataDeploymentService._deploy_batch(geo_zone, batch)
+        return DataDeploymentService._deploy_batch(geo_zone, batch, year)
 
     @staticmethod
-    def _deploy_batch(geo_zone: GeoZone, batch: Dict[str, Any]) -> Dict[str, Any]:
+    def _deploy_batch(
+        geo_zone: GeoZone, batch: Dict[str, Any], year: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """`year`, given by the admin, replaces the imagery year of the batch's run
+        (none, no run at all, or a wrong one): it dates and names the TileSet."""
+        if year is not None:
+            batch = {**batch, "src_image_year": year}
+        reason = _undeployable_reason(batch)
+        if reason is not None:
+            raise ValueError(
+                f'Batch "{batch.get("batch_name")}" cannot be deployed ({reason})'
+            )
+
         department_code, geozone_code = DataDeploymentService._resolve_codes(geo_zone)
 
         try:
@@ -307,12 +333,6 @@ class DataDeploymentService:
                 )
         except IntegrityError as error:
             raise ValueError(f"Deployment conflict: {error}")
-
-        if not batch_tile_sets:
-            raise ValueError(
-                f'Batch "{batch.get("batch_name")}" cannot be deployed '
-                "(missing tiles url or imagery year)"
-            )
 
         # create_tile first: detections import onto these tiles, so they must exist.
         # Idempotent (INSERT ... ON CONFLICT (x,y,z) DO NOTHING), so re-deploying a batch
@@ -432,16 +452,12 @@ class DataDeploymentService:
         effective_geo_zones = DataDeploymentService._effective_geo_zones(geo_zone)
 
         for batch in batches:
-            year = batch["src_image_year"]
-            url = batch_tiles_url_to_xyz(batch["batch_tiles_url"])
             # A bad batch is skipped, not fatal — one of them must not roll back the rest.
-            if (
-                not url
-                or year is None
-                or not MIN_IMAGERY_YEAR <= year <= MAX_IMAGERY_YEAR
-            ):
+            if _undeployable_reason(batch) is not None:
                 skipped_batches.append({"id": batch["id"], "name": batch["batch_name"]})
                 continue
+            year = batch["src_image_year"]
+            url = batch_tiles_url_to_xyz(batch["batch_tiles_url"])
 
             name = f"{geo_zone.name} ({geozone_code}) {year}"
             # get_or_create (by unique name) makes re-runs idempotent and narrows the

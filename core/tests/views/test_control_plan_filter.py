@@ -5,11 +5,7 @@ parcels of one plan."""
 from core.models.detection import DetectionSource
 from core.models.detection_data import DetectionControlStatus
 from core.tests.fixtures.control_plan import PLAN_URL, ControlPlanTestCase
-from core.tests.fixtures.users import (
-    add_user_to_group,
-    create_regular_user,
-    create_user_group,
-)
+from core.tests.fixtures.users import create_super_admin
 
 
 class ControlPlanFilterTests(ControlPlanTestCase):
@@ -172,16 +168,15 @@ class ControlPlanFilterTests(ControlPlanTestCase):
         )
 
     def test_ignored_without_access_to_the_control_plans(self):
-        outsider = create_regular_user(email="filter-outsider@test.com")
-        group = create_user_group(name="Hérault sans flag", geo_zones=[self.herault])
-        group.object_type_categories.add(self.category)
-        group.geo_custom_zones.add(self.zone_a, self.zone_b)
-        add_user_to_group(outsider, group)
+        # no group, so no plan: a super admin sees every detection
+        outsider = create_super_admin(email="filter-outsider@test.com")
         self.authenticate_user(outsider)
 
+        detection_uuids = self._detection_uuids("/api/detection-list/")
+        self.assertTrue(detection_uuids)
         self.assertEqual(
             self._detection_uuids("/api/detection-list/", controlPlan="true"),
-            self._detection_uuids("/api/detection-list/"),
+            detection_uuids,
         )
 
     def test_one_plan_only(self):

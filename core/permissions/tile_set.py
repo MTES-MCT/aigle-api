@@ -84,6 +84,7 @@ class TileSetPermission(
     def get_previews(
         self,
         filter_tile_set_intersects_geometry: Optional[MultiPolygon] = None,
+        include_tile_set_id: Optional[int] = None,
         *args,
         **kwargs,
     ) -> List[TileSetPreview]:
@@ -112,6 +113,10 @@ class TileSetPermission(
             if not tile_sets_most_recent_map.get(tile_set.id):
                 tile_sets_most_recent_map[tile_set.id] = tile_set
                 break
+
+        for tile_set in tile_sets:
+            if tile_set.id == include_tile_set_id:
+                tile_sets_most_recent_map[tile_set.id] = tile_set
 
         tile_set_previews = []
 

@@ -55,17 +55,23 @@ class ControlPlanAccessTests(ControlPlanTestCase):
     def test_unauthenticated_is_refused(self):
         self.assertEqual(self.client.get(PLAN_URL).status_code, 401)
 
-    def test_a_user_without_the_flag_nor_internal_is_refused(self):
+    def test_a_user_without_any_group_is_refused(self):
         outsider = create_regular_user(email="plan-outsider@test.com")
-        add_user_to_group(
-            outsider, create_user_group(name="Sans flag", geo_zones=[self.herault])
-        )
         self.authenticate_user(outsider)
 
         self.assertEqual(self.client.get(PLAN_URL).status_code, 403)
         self.assertEqual(self.client.get(f"{PLAN_URL}groups/").status_code, 403)
 
-    def test_a_member_of_a_flagged_group_sees_its_group(self):
+    def test_a_deactivated_member_is_refused(self):
+        deactivated = create_user(
+            email="plan-deactivated@test.com", user_role=UserRole.DEACTIVATED
+        )
+        add_user_to_group(deactivated, self.group)
+        self.authenticate_user(deactivated)
+
+        self.assertEqual(self.client.get(PLAN_URL).status_code, 403)
+
+    def test_a_member_of_a_group_sees_its_group(self):
         self.authenticate_user(self.writer)
 
         response = self.client.get(f"{PLAN_URL}groups/")
@@ -84,15 +90,15 @@ class ControlPlanAccessTests(ControlPlanTestCase):
             ],
         )
 
-    def test_an_internal_user_writes_on_a_group_without_the_flag(self):
-        internal = create_user(email="plan-internal@test.com", is_staff=True)
-        unflagged = create_user_group(name="Équipe test", geo_zones=[self.herault])
-        unflagged.geo_custom_zones.add(self.zone_a)
-        add_user_to_group(internal, unflagged)
+    def test_a_writer_of_any_group_creates_a_plan(self):
+        member = create_regular_user(email="plan-member@test.com")
+        user_group = create_user_group(name="Équipe test", geo_zones=[self.herault])
+        user_group.geo_custom_zones.add(self.zone_a)
+        add_user_to_group(member, user_group)
 
-        plan = self.create_plan(user=internal, user_group=unflagged)
+        plan = self.create_plan(user=member, user_group=user_group)
 
-        self.assertEqual(plan["userGroup"]["uuid"], str(unflagged.uuid))
+        self.assertEqual(plan["userGroup"]["uuid"], str(user_group.uuid))
         self.assertTrue(plan["canEdit"])
 
     def test_a_read_only_member_reads_but_cannot_write(self):
@@ -111,8 +117,6 @@ class ControlPlanAccessTests(ControlPlanTestCase):
     def test_write_on_another_group_does_not_open_this_one(self):
         plan = self.create_plan()
         other_group = create_user_group(name="Autre groupe", geo_zones=[self.herault])
-        other_group.feature_flags = [FeatureFlag.PLAN_DE_CONTROLE]
-        other_group.save()
         add_user_to_group(self.reader, other_group)
         self.authenticate_user(self.reader)
 
@@ -124,8 +128,6 @@ class ControlPlanAccessTests(ControlPlanTestCase):
         plan = self.create_plan()
         stranger = create_regular_user(email="plan-stranger@test.com")
         other_group = create_user_group(name="Gard plan", geo_zones=[self.nimes])
-        other_group.feature_flags = [FeatureFlag.PLAN_DE_CONTROLE]
-        other_group.save()
         add_user_to_group(stranger, other_group)
         self.authenticate_user(stranger)
 
@@ -145,11 +147,10 @@ class ControlPlanAccessTests(ControlPlanTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.json()["canEdit"])
 
-        unflagged = create_user_group(
-            name="Groupe non flaggé", geo_zones=[self.herault]
-        )
-        response = self.client.get(PLAN_URL, **{HEADER_NAME: str(unflagged.uuid)})
-        self.assertEqual(response.status_code, 403)
+        other_group = create_user_group(name="Autre groupe", geo_zones=[self.herault])
+        response = self.client.get(PLAN_URL, **{HEADER_NAME: str(other_group.uuid)})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), [])
 
 
 class ControlPlanLifecycleTests(ControlPlanTestCase):
@@ -1493,8 +1494,6 @@ class ControlPlanEligibleCountTests(ControlPlanTestCase):
     def test_the_group_or_plan_of_another_group_is_not_found(self):
         stranger = create_regular_user(email="plan-count-stranger@test.com")
         other_group = create_user_group(name="Gard plan", geo_zones=[self.nimes])
-        other_group.feature_flags = [FeatureFlag.PLAN_DE_CONTROLE]
-        other_group.save()
         add_user_to_group(stranger, other_group)
         self.authenticate_user(stranger)
 
@@ -2230,10 +2229,8 @@ class ControlPlanOptionsTests(ControlPlanTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["customZonesCount"], 0)
 
-    def test_the_flag_is_offered_to_the_user_groups(self):
-        self.assertIn(
-            (FeatureFlag.PLAN_DE_CONTROLE, "Plan de contrôle"), FeatureFlag.choices
-        )
+    def test_the_flag_is_no_longer_offered_to_the_user_groups(self):
+        self.assertNotIn("PLAN_DE_CONTROLE", FeatureFlag.values)
 
 
 class ControlPlanSideEffectsTests(ControlPlanTestCase):
@@ -2322,9 +2319,6 @@ class ControlPlanObjectSheetTests(ControlPlanTestCase):
         self.assertEqual(self.client.get(self.STATUS_URL, params).status_code, 401)
 
         outsider = create_regular_user(email="plan-outsider@test.com")
-        add_user_to_group(
-            outsider, create_user_group(name="Sans flag", geo_zones=[self.herault])
-        )
         self.authenticate_user(outsider)
         self.assertEqual(self.client.get(self.STATUS_URL, params).status_code, 403)
 

@@ -491,7 +491,16 @@ class DataDeploymentBatchesViewTests(BaseAPITestCase):
             "https://tiles.aigle.beta.gouv.fr/aerial/languedoc/2024_herault/{z}/{x}/{y}.webp",
         )
         self.assertEqual(herault["deployStatus"], "NOT_DEPLOYED")
+        self.assertEqual(herault["year"], 2024)  # the imagery year of its run
         self.assertEqual(by_name["batch-montpellier"]["geozoneName"], "Montpellier")
+
+    def test_batch_without_run_has_no_year(self):
+        _insert_batch(None, "runless")
+
+        self.authenticate_user(create_super_admin())
+        (batch,) = self.client.get(BATCHES_ENDPOINT).json()["results"]
+        self.assertIsNone(batch["runId"])
+        self.assertIsNone(batch["year"])
 
     def test_q_filters_on_batch_name_only(self):
         run_id = _insert_run(self.department.id)
@@ -1387,7 +1396,93 @@ class DataDeploymentBatchRunViewTests(BaseAPITestCase):
         with patch(RUN_COMMAND_PATH) as run_command:
             response = self.client.post(self._url(self.department.id, batch_id))
         self.assertEqual(response.status_code, 400)
-        self.assertIn("cannot be deployed", response.json()["detail"].lower())
+        self.assertEqual(
+            response.json()["detail"],
+            'Batch "no-year" cannot be deployed (missing imagery year)',
+        )
+        run_command.assert_not_called()
+        self.assertFalse(TileSet.objects.exists())
+
+    def test_batch_run_without_tiles_url_says_so(self):
+        batch_id = _insert_batch(_insert_run(self.department.id), "no-tiles")
+
+        self.authenticate_user(create_super_admin())
+        with patch(RUN_COMMAND_PATH) as run_command:
+            # a year doesn't make up for the missing tiles
+            response = self.client.post(
+                self._url(self.department.id, batch_id), {"year": 2018}, format="json"
+            )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.json()["detail"],
+            'Batch "no-tiles" cannot be deployed (missing tiles url)',
+        )
+        run_command.assert_not_called()
+
+    def test_batch_run_given_year_deploys_a_batch_without_one(self):
+        run_id = _insert_run(self.department.id, src_image_year=None)
+        batch_id = _insert_batch(run_id, "no-year", tiles_url="s3://aigle-tiles/x/2018")
+
+        self.authenticate_user(create_super_admin())
+        with patch(RUN_COMMAND_PATH, return_value="task-uuid"):
+            response = self.client.post(
+                self._url(self.department.id, batch_id), {"year": 2018}, format="json"
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["tileSetsCreated"], ["Hérault (34) 2018"])
+        self.assertEqual(
+            TileSet.objects.get(name="Hérault (34) 2018").date, date(2018, 1, 1)
+        )
+
+    def test_batch_run_given_year_replaces_the_run_year(self):
+        run_id = _insert_run(self.department.id, src_image_year=2024)
+        batch_id = _insert_batch(run_id, "batch", tiles_url="s3://aigle-tiles/x/2018")
+
+        self.authenticate_user(create_super_admin())
+        with patch(RUN_COMMAND_PATH, return_value="task-uuid"):
+            response = self.client.post(
+                self._url(self.department.id, batch_id), {"year": "2018"}, format="json"
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["tileSetsCreated"], ["Hérault (34) 2018"])
+        self.assertFalse(TileSet.objects.filter(name="Hérault (34) 2024").exists())
+
+    def test_batch_run_null_year_keeps_the_run_year(self):
+        run_id = _insert_run(self.department.id, src_image_year=2024)
+        batch_id = _insert_batch(run_id, "batch", tiles_url="s3://aigle-tiles/x/2024")
+
+        self.authenticate_user(create_super_admin())
+        with patch(RUN_COMMAND_PATH, return_value="task-uuid"):
+            response = self.client.post(
+                self._url(self.department.id, batch_id), {"year": None}, format="json"
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["tileSetsCreated"], ["Hérault (34) 2024"])
+
+    def test_batch_run_invalid_year_returns_400(self):
+        run_id = _insert_run(self.department.id, src_image_year=2024)
+        batch_id = _insert_batch(run_id, "batch", tiles_url="s3://aigle-tiles/x/2024")
+
+        self.authenticate_user(create_super_admin())
+        with patch(RUN_COMMAND_PATH) as run_command:
+            for year, detail in (
+                ("2018a", "year must be an integer"),
+                (2018.5, "year must be an integer"),
+                (True, "year must be an integer"),
+                (
+                    1850,
+                    'Batch "batch" cannot be deployed '
+                    "(imagery year 1850 outside 1900-2100)",
+                ),
+            ):
+                with self.subTest(year=year):
+                    response = self.client.post(
+                        self._url(self.department.id, batch_id),
+                        {"year": year},
+                        format="json",
+                    )
+                    self.assertEqual(response.status_code, 400)
+                    self.assertEqual(response.json()["detail"], detail)
         run_command.assert_not_called()
         self.assertFalse(TileSet.objects.exists())
 
@@ -1403,10 +1498,10 @@ class DataDeploymentBatchRunOnGeozoneViewTests(BaseAPITestCase):
         self.commune = create_montpellier_commune(department=self.department)
         _provision_schema()
 
-    def _post(self, batch_id, geozone_uuid):
+    def _post(self, batch_id, geozone_uuid, **body):
         return self.client.post(
             BATCH_RUN_ON_GEOZONE_ENDPOINT.format(batch_id=batch_id),
-            {"geozoneUuid": str(geozone_uuid)},
+            {"geozoneUuid": str(geozone_uuid), **body},
             format="json",
         )
 
@@ -1531,6 +1626,38 @@ class DataDeploymentBatchRunOnGeozoneViewTests(BaseAPITestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("cannot be deployed", response.json()["detail"].lower())
         run_command.assert_not_called()
+
+    def test_batch_without_run_deploys_with_the_given_year(self):
+        batch_id = _insert_batch(
+            None, "runless", tiles_url="s3://aigle-tiles/aerial/2018_pertuis"
+        )
+
+        self.authenticate_user(create_super_admin())
+        with patch(RUN_COMMAND_PATH, return_value="task-uuid") as run_command:
+            response = self._post(batch_id, self.commune.uuid, year=2018)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json()["tileSetsCreated"], ["Montpellier (34172) 2018"]
+        )
+        tile_set = TileSet.objects.get(name="Montpellier (34172) 2018")
+        self.assertEqual(tile_set.date, date(2018, 1, 1))
+        self.assertEqual(
+            tile_set.url,
+            "https://tiles.aigle.beta.gouv.fr/aerial/2018_pertuis/{z}/{x}/{y}.webp",
+        )
+        self.assertEqual(len(run_command.call_args_list), 4)
+
+    def test_invalid_year_returns_400(self):
+        batch_id = _insert_batch(None, "runless", tiles_url="s3://aigle-tiles/x/y")
+
+        self.authenticate_user(create_super_admin())
+        with patch(RUN_COMMAND_PATH) as run_command:
+            response = self._post(batch_id, self.commune.uuid, year="deux mille")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["detail"], "year must be an integer")
+        run_command.assert_not_called()
+        self.assertFalse(TileSet.objects.exists())
 
 
 class DataDeploymentZaeRunViewTests(BaseAPITestCase):

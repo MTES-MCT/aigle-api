@@ -24,10 +24,9 @@ class UserGroupType(models.TextChoices):
 class FeatureFlag(models.TextChoices):
     """Every feature that can be switched on per user group.
 
-    The label is what the admin form displays, so it is written for a human.
+    The label is what the admin form displays, so it is written for a human. Empty
+    for now: the admin form hides the section while it is.
     """
-
-    PLAN_DE_CONTROLE = "PLAN_DE_CONTROLE", "Plan de contrôle"
 
 
 class UserGroup(TimestampedModelMixin, UuidModelMixin, DeletableModelMixin):

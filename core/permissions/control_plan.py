@@ -8,7 +8,6 @@ from rest_framework.exceptions import PermissionDenied
 from core.models.control_plan import ControlPlan
 from core.models.user import User
 from core.models.user_group import (
-    FeatureFlag,
     UserGroup,
     UserGroupRight,
     UserUserGroup,
@@ -20,9 +19,8 @@ CONTROL_PLAN_EDIT_PERMISSION_DENIED_MESSAGE = "Vous devez avoir le droit d'écri
 class ControlPlanPermission:
     """Who reaches the control plans, and of which groups.
 
-    A group's plans are open to its members when the group carries the PLAN_DE_CONTROLE
-    flag, or to any member flagged internal (is_staff). A SUPER_ADMIN impersonating a
-    group (X-User-Group-Uuid) acts as that group only.
+    A group's plans are open to its members. A SUPER_ADMIN impersonating a group
+    (X-User-Group-Uuid) acts as that group only.
 
     Rights are read from the membership itself: the "as the group" scoping used to
     compute a plan's territory grants every right, so it must never answer this."""
@@ -39,26 +37,13 @@ class ControlPlanPermission:
             user=request.user, scoped_user_group=resolve_scoped_user_group(request)
         )
 
-    def _group_has_feature(self, user_group: UserGroup) -> bool:
-        return self.user.is_staff or FeatureFlag.PLAN_DE_CONTROLE in (
-            user_group.feature_flags or []
-        )
-
     def accessible_groups(self) -> QuerySet[UserGroup]:
         if self.scoped_user_group is not None:
-            if self._group_has_feature(self.scoped_user_group):
-                return UserGroup.objects.filter(id=self.scoped_user_group.id)
-            return UserGroup.objects.none()
+            return UserGroup.objects.filter(id=self.scoped_user_group.id)
 
-        queryset = UserGroup.objects.filter(
+        return UserGroup.objects.filter(
             deleted=False, user_user_groups__user=self.user
-        )
-        if not self.user.is_staff:
-            queryset = queryset.filter(
-                feature_flags__contains=[FeatureFlag.PLAN_DE_CONTROLE]
-            )
-
-        return queryset.distinct()
+        ).distinct()
 
     def has_access(self) -> bool:
         return self.accessible_groups().exists()
