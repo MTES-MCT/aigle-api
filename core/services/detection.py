@@ -1,7 +1,7 @@
 from typing import List, Optional, Iterable, Dict, Any
 from django.contrib.gis.geos import GEOSGeometry
 from django.contrib.gis.db.models.functions import Intersection, Area, Centroid
-from django.db.models import Value, Q
+from django.db.models import Case, IntegerField, Q, Value, When
 from django.db import transaction
 
 from core.constants.detection import PERCENTAGE_SAME_DETECTION_THRESHOLD
@@ -30,22 +30,36 @@ class DetectionService:
         detection_geometry: GEOSGeometry,
         object_type_id: int,
         exclude_tile_set_ids: Iterable[int],
+        match_original_object_type: bool = False,
     ) -> List[Detection]:
+        """`match_original_object_type`: also the detections of the objects a user
+        retyped away from `object_type_id` (the model predicting that type again)."""
         linked_detections_queryset = Detection.objects
 
         linked_detections_queryset = linked_detections_queryset.filter(
             ~Q(tile_set__id__in=exclude_tile_set_ids)
         )
+        same_object_type = Q(detection_object__object_type__id=object_type_id)
+        object_type_filter = same_object_type
+        if match_original_object_type:
+            object_type_filter |= Q(
+                detection_object__original_object_type__id=object_type_id
+            )
         linked_detections_queryset = linked_detections_queryset.filter(
-            geometry__intersects=detection_geometry,
-            detection_object__object_type__id=object_type_id,
+            object_type_filter, geometry__intersects=detection_geometry
         )
         linked_detections_queryset = linked_detections_queryset.annotate(
-            intersection_area=Area(Intersection("geometry", Value(detection_geometry)))
+            intersection_area=Area(Intersection("geometry", Value(detection_geometry))),
+            # an object of that very type comes before a retyped one
+            retyped=Case(
+                When(same_object_type, then=Value(0)),
+                default=Value(1),
+                output_field=IntegerField(),
+            ),
         )
         # most recent tile set wins; largest overlap breaks ties within the same date
         linked_detections_queryset = linked_detections_queryset.order_by(
-            "-tile_set__date", "-intersection_area"
+            "retyped", "-tile_set__date", "-intersection_area"
         )
         linked_detections_queryset = linked_detections_queryset.select_related(
             "detection_object", "detection_data"
@@ -280,7 +294,7 @@ class DetectionService:
             raise ValueError(f"Object type with uuid {object_type_uuid} not found")
 
         with transaction.atomic():
-            detection.detection_object.object_type = object_type
+            detection.detection_object.set_object_type(object_type)
             detection.detection_object.save()
 
             PrescriptionService.compute_prescription(

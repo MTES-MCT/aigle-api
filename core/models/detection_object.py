@@ -25,6 +25,16 @@ class DetectionObject(
     object_type = models.ForeignKey(
         ObjectType, related_name="detected_objects", on_delete=models.CASCADE
     )
+    # The type the object had before a user changed it (what the model predicted, or
+    # what its drawer picked). NULL while it is the current one.
+    original_object_type = models.ForeignKey(
+        ObjectType,
+        related_name="originally_detected_objects",
+        blank=True,
+        null=True,
+        on_delete=models.SET_NULL,
+        db_index=False,
+    )
     parcel = models.ForeignKey(
         Parcel,
         related_name="detection_objects",
@@ -49,6 +59,17 @@ class DetectionObject(
     history = HistoricalRecords(
         bases=[HistoriedModelMixin], cascade_delete_history=True
     )
+
+    def set_object_type(self, object_type: ObjectType) -> None:
+        if object_type.id == self.object_type_id:
+            return
+
+        if self.original_object_type_id is None:
+            self.original_object_type_id = self.object_type_id
+        elif self.original_object_type_id == object_type.id:
+            self.original_object_type = None
+
+        self.object_type = object_type
 
     class Meta:
         indexes = UuidModelMixin.Meta.indexes + [

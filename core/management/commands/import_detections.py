@@ -163,6 +163,7 @@ class Command(CommandRunTrackerMixin, BaseCommand):
             ).values_list("import_id", flat=True)
         )
         self.skipped_already_imported = 0
+        self.linked_to_retyped_objects = 0
 
         inference_filter = InferenceFilter(batch_id=self.batch_id)
 
@@ -194,6 +195,11 @@ class Command(CommandRunTrackerMixin, BaseCommand):
             log_event(
                 f"Skipped {self.skipped_already_imported} row(s) already imported "
                 f"for batch {self.batch_id}"
+            )
+        if self.linked_to_retyped_objects:
+            log_event(
+                f"Linked {self.linked_to_retyped_objects} detection(s) to an object "
+                "whose type a user changed"
             )
         TileSet.objects.filter(id=self.tile_set.id).update(
             last_import_ended_at=datetime.now()
@@ -264,7 +270,11 @@ class Command(CommandRunTrackerMixin, BaseCommand):
                 detection
                 for detection in self.detections_to_insert
                 if detection.geometry.intersects(geometry)
-                and detection.detection_object.object_type == object_type
+                and object_type.id
+                in (
+                    detection.detection_object.object_type_id,
+                    detection.detection_object.original_object_type_id,
+                )
             ]
             if linked_detections_to_insert:
                 for linked_detection in linked_detections_to_insert:
@@ -283,6 +293,7 @@ class Command(CommandRunTrackerMixin, BaseCommand):
                 detection_geometry=geometry,
                 object_type_id=object_type.id,
                 exclude_tile_set_ids=[],
+                match_original_object_type=True,
             )
 
             # WE DO NOT FILTER OUT DETECTIONS THAT ARE NOT IN THE SAME TILE SET ANYMORE
@@ -305,6 +316,7 @@ class Command(CommandRunTrackerMixin, BaseCommand):
                 detection_geometry=geometry,
                 object_type_id=object_type.id,
                 exclude_tile_set_ids=[self.tile_set.id],
+                match_original_object_type=True,
             )
 
         # centroid (DB expression) still feeds the parcel/commune ST_Contains lookups below
@@ -350,6 +362,11 @@ class Command(CommandRunTrackerMixin, BaseCommand):
         if linked_detections:
             linked_detection = linked_detections[0]
             detection_object = linked_detection.detection_object
+
+            # the model predicts again the type a user corrected: the object keeps the
+            # user's type
+            if detection_object.object_type_id != object_type.id:
+                self.linked_to_retyped_objects += 1
 
             if not detection_object.address and serialized_detection["address"]:
                 detection_object.address = serialized_detection["address"]

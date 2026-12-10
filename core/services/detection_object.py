@@ -218,7 +218,7 @@ class DetectionObjectService:
                         f"Object type with uuid {object_type_uuid} not found"
                     )
 
-                detection_object.object_type = object_type
+                detection_object.set_object_type(object_type)
                 PrescriptionService.compute_prescription(
                     detection_object=detection_object
                 )

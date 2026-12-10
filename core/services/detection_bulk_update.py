@@ -38,7 +38,7 @@ class DetectionBulkUpdateService:
                 detection_datas_to_update.append(detection.detection_data)
 
             if object_type:
-                detection.detection_object.object_type = object_type
+                detection.detection_object.set_object_type(object_type)
                 detection_objects_to_update.append(detection.detection_object)
 
         if detection_data_fields_to_update or detection_objects_to_update:
@@ -133,7 +133,9 @@ class DetectionBulkUpdateService:
 
         if detection_objects_to_update:
             bulk_update_with_history(
-                detection_objects_to_update, DetectionObject, ["object_type"]
+                detection_objects_to_update,
+                DetectionObject,
+                ["object_type", "original_object_type"],
             )
 
         if detection_datas_to_update or detection_objects_to_update:
