@@ -184,11 +184,11 @@ class SupervisingGroupPermission(BasePermission):
 
 
 class ControlPlanFeaturePermission(BasePermission):
-    """The control plan screens: internal users (is_staff), or members of a group
-    carrying the PLAN_DE_CONTROLE flag. Which groups, and the write right on each, are
-    checked by core.permissions.control_plan."""
+    """The control plan screens: any active member of a group (a plan is a group's).
+    Which groups, and the write right on each, are checked by
+    core.permissions.control_plan."""
 
-    message = "Le plan de contrôle n'est pas ouvert à vos groupes"
+    message = "Le plan de contrôle n'est ouvert qu'aux membres d'un groupe"
 
     def has_permission(self, request, view):
         from core.permissions.control_plan import ControlPlanPermission
