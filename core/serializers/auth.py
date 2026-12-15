@@ -9,8 +9,10 @@ from rest_framework_simplejwt.settings import api_settings
 
 from core.models.user import UserRole
 from core.services.proconnect import (
+    PROCONNECT_REQUIRED_CODE,
     PROCONNECT_REQUIRED_MESSAGE,
     is_proconnect_token,
+    is_required_for_all_users,
     requires_proconnect,
 )
 
@@ -19,6 +21,7 @@ class LoginErrorCode:
     INVALID_CREDENTIALS = "INVALID_CREDENTIALS"
     ACCOUNT_INACTIVE = "ACCOUNT_INACTIVE"
     ACCOUNT_DEACTIVATED = "ACCOUNT_DEACTIVATED"
+    PROCONNECT_REQUIRED = PROCONNECT_REQUIRED_CODE
 
 
 class LoginError(exceptions.APIException):
@@ -45,6 +48,13 @@ def validate_login_user(user) -> None:
 
 class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
     def validate(self, attrs):
+        # Avant tout calcul de hash : la réponse est la même pour tous les comptes, et le
+        # mot de passe n'est plus vérifié du tout, donc plus attaquable.
+        if is_required_for_all_users():
+            raise LoginError(
+                PROCONNECT_REQUIRED_MESSAGE, LoginErrorCode.PROCONNECT_REQUIRED
+            )
+
         email = attrs.get("email")
         password = attrs.get("password")
 
@@ -84,3 +94,5 @@ class ProConnectLoginInputSerializer(serializers.Serializer):
     code = serializers.CharField(max_length=2048)
     state = serializers.CharField(max_length=2048)
     flow = serializers.CharField(max_length=2048)
+    # RFC 9207 : l'émetteur de la réponse d'autorisation, quand ProConnect le rend.
+    iss = serializers.CharField(max_length=2048, required=False, allow_blank=True)

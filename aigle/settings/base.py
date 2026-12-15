@@ -189,6 +189,10 @@ REST_FRAMEWORK = {
         "contact": os.environ.get("THROTTLE_CONTACT", "10/hour"),
         # Bandeau de la page de connexion : appelé à chaque affichage du formulaire.
         "site_banner_login": os.environ.get("THROTTLE_SITE_BANNER_LOGIN", "120/min"),
+        # ProConnect : page de connexion et départ vers ProConnect, puis retour. Larges,
+        # car partagés par les agents derrière une même IP quand tous y passent.
+        "proconnect": os.environ.get("THROTTLE_PROCONNECT", "120/min"),
+        "proconnect_login": os.environ.get("THROTTLE_PROCONNECT_LOGIN", "60/min"),
     },
     "DEFAULT_RENDERER_CLASSES": (
         "djangorestframework_camel_case.render.CamelCaseJSONRenderer",
@@ -225,10 +229,14 @@ SIMPLE_JWT = {
     "ROTATE_REFRESH_TOKENS": True,
     "BLACKLIST_AFTER_ROTATION": True,
     "UPDATE_LAST_LOGIN": True,
+    # Émission et refresh refusés aux comptes supprimés ou désactivés, pas seulement
+    # inactifs (is_active n'est jamais modifié par l'admin d'AIGLE).
+    "USER_AUTHENTICATION_RULE": "core.utils.authentication.user_authentication_rule",
 }
 
-# ProConnect (OpenID Connect), obligatoire pour les super-administrateurs : inactif, et
-# le mot de passe accepté pour tous, tant qu'une des variables manque. Les deux URLs
+# ProConnect (OpenID Connect), obligatoire pour les super-administrateurs, et pour tous
+# quand un super-administrateur l'active (/admin/proconnect) : inactif, et le mot de
+# passe accepté pour tous, tant qu'une des variables manque. Les deux URLs
 # pointent sur le front et doivent être déclarées à l'identique chez ProConnect. Voir la
 # section ProConnect du README.
 PROCONNECT_ISSUER = os.environ.get("PROCONNECT_ISSUER", "")

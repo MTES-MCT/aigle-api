@@ -22,6 +22,7 @@ from .user_group import UserGroup, UserUserGroup
 from .path_validation_progress import PathValidationProgress
 from .webinar import Webinar
 from .site_banner import SiteBanner, SiteBannerType
+from .proconnect_settings import ProConnectSettings
 
 from .parcel import Parcel
 

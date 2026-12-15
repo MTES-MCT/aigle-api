@@ -141,8 +141,8 @@ class UserViewSetTests(BaseAPITestCase):
 
 
 class UserWritePasswordTests(BaseAPITestCase):
-    """The write responses used to echo the stored password hash. The password stays
-    required on create and on PUT, optional on PATCH."""
+    """The write responses used to echo the stored password hash. The password is
+    optional: a new account without one gets a random one, an update keeps it."""
 
     PASSWORD = "Password123!"
 
@@ -174,14 +174,18 @@ class UserWritePasswordTests(BaseAPITestCase):
             User.objects.get(email="pw-new@test.com").check_password(self.PASSWORD)
         )
 
-    def test_create_requires_a_password(self):
+    def test_create_without_password_draws_a_random_one(self):
+        """ProConnect exigé de tous : l'admin n'a plus de mot de passe à inventer. Le
+        compte en a un, inconnu, que « Mot de passe oublié » remplace si besoin."""
         payload = self._payload()
         del payload["password"]
 
         response = self.client.post(reverse("UserViewSet-list"), payload, format="json")
 
-        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertIn("password", response.json())
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        user = User.objects.get(email="pw-new@test.com")
+        self.assertTrue(user.has_usable_password())
+        self.assertFalse(user.check_password(""))
 
     def test_patch_does_not_return_the_password(self):
         response = self.client.patch(
@@ -214,14 +218,17 @@ class UserWritePasswordTests(BaseAPITestCase):
         self.user.refresh_from_db()
         self.assertTrue(self.user.check_password(self.PASSWORD))
 
-    def test_put_requires_a_password(self):
+    def test_put_without_password_keeps_it(self):
+        self.user.set_password(self.PASSWORD)
+        self.user.save()
         payload = self._payload(email=self.user.email)
         del payload["password"]
 
         response = self.client.put(self.detail_url, payload, format="json")
 
-        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertIn("password", response.json())
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password(self.PASSWORD))
 
 
 class UserFeatureFlagsTests(BaseAPITestCase):

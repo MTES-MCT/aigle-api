@@ -101,13 +101,22 @@ During development, Django provides a browsable API at http://127.0.0.1:8000/. U
 
 ### ProConnect
 
-Super admins must log in with [ProConnect](https://partenaires.proconnect.gouv.fr/docs/fournisseur-service) (OpenID Connect); nobody else can, and nothing changes for other users. A super admin is an account with the `SUPER_ADMIN` role **and** an email listed in `PROCONNECT_SUPER_ADMIN_EMAILS`: ProConnect needs both, and either one alone already blocks the password. The list lives in the server environment, not in the repository, which is public.
+Any existing, active AIGLE account can log in with [ProConnect](https://partenaires.proconnect.gouv.fr/docs/fournisseur-service) (OpenID Connect), matched by its email (case ignored; two accounts differing only by case match none). No account is ever created by a ProConnect login. Who **must** use it, once ProConnect is configured:
+- the super admins, always. A super admin is an account with the `SUPER_ADMIN` role **and** an email listed in `PROCONNECT_SUPER_ADMIN_EMAILS`: ProConnect needs both, and either one alone locks the account out. The list lives in the server environment, not in the repository, which is public;
+- every user, when a super admin turns it on in **Administration > Connexion ProConnect** (`/admin/proconnect`, `PUT /api/proconnect-settings/ {requiredForAllUsers}`, logged in the user action log). Turning it off gives the password back to everyone but the super admins.
 
-Once ProConnect is configured, for those accounts:
-- the password is refused (`POST /auth/jwt/create/`, through `core.utils.authentication.PasswordBackend`), with the same `INVALID_CREDENTIALS` as a wrong password;
-- tokens not issued by ProConnect are refused (`401 proconnect_required`, access and refresh): the sessions opened with a password before the switch end on their next request.
+For an account that must use ProConnect:
+- the password is refused (`POST /auth/jwt/create/`): with the same `INVALID_CREDENTIALS` as a wrong password while only the super admins are concerned, with `PROCONNECT_REQUIRED` for everyone (without checking the password) when it is required of all;
+- tokens not issued by ProConnect are refused (`401 proconnect_required`, access and refresh): the sessions opened with a password end on their next request;
+- when it is required of all, the password reset routes answer `400 PROCONNECT_REQUIRED` and send nothing.
 
-Flow: the login form loads `GET /auth/proconnect/` (SHA-256 hashes of the listed emails, empty while ProConnect is off; the addresses never reach the front) and, when the typed email matches, shows the ProConnect button instead of the password. The button calls `GET /auth/proconnect/authorize/` for the ProConnect URL and a signed `flow` (state and nonce, valid 10 minutes) kept in the tab's sessionStorage. ProConnect sends the browser back to the front (`/login/proconnect`), which posts `code`, `state` and `flow` to `POST /auth/proconnect/login/`. The API checks the state, exchanges the code, verifies the ID token (signature from the JWKS, issuer, audience, nonce) and the userinfo `sub`, then returns `access`/`refresh` tokens marked `login_method: proconnect` (kept across refreshes) and a `logoutUrl`. A logout from the menu goes through that URL to end the ProConnect session too.
+A soft-deleted account (`deleted`), or a `DEACTIVATED` one, can neither log in nor refresh, by password or ProConnect, and its tokens are refused (`SIMPLE_JWT["USER_AUTHENTICATION_RULE"]`).
+
+Flow: the login form loads `GET /auth/proconnect/` (`{enabled, requiredForAllUsers}`, nothing about the accounts) and shows the ProConnect button, alone or above the password form. The button calls `GET /auth/proconnect/authorize/` for the ProConnect URL and a signed `flow` (state, nonce and PKCE `code_verifier`, valid 10 minutes) kept in the tab's sessionStorage. ProConnect sends the browser back to the front (`/login/proconnect/callback`), which posts `code`, `state`, `iss` and `flow` to `POST /auth/proconnect/login/`. The API checks the state and the `iss` (RFC 9207), exchanges the code with the PKCE verifier, verifies the ID token (signature from the JWKS, RS256/ES256 only, issuer, audience, `azp`, nonce) and the userinfo (`sub`, and `iss`/`aud` when signed), then returns `access`/`refresh` tokens marked `login_method: proconnect` (kept across refreshes) and a `logoutUrl`. A refused account (`PROCONNECT_NO_ACCOUNT`, `PROCONNECT_NOT_ALLOWED`, `ACCOUNT_INACTIVE`, `ACCOUNT_DEACTIVATED`) also gets a `logoutUrl`, so that the user can switch ProConnect accounts. A logout from the menu goes through that URL to end the ProConnect session too.
+
+Throttling: `THROTTLE_PROCONNECT` (status + authorize, default `120/min`) and `THROTTLE_PROCONNECT_LOGIN` (default `60/min`), per IP, wider than the password's `login` scope since every agent behind one IP goes through them.
+
+Break-glass (no super admin can log in, ProConnect down): `python manage.py proconnect_for_all_users off` on the API server gives the password back to everyone but the super admins (`on`, or no argument for the current state). To give it back to the super admins too, empty `PROCONNECT_CLIENT_ID` in `.env` and restart the API.
 
 | Variable | Value |
 |---|---|
@@ -118,7 +127,7 @@ Flow: the login form loads `GET /auth/proconnect/` (SHA-256 hashes of the listed
 | `PROCONNECT_SUPER_ADMIN_EMAILS` | The super admins, comma-separated (case is ignored) |
 | `PROCONNECT_ALLOW_INTEGRATION` | `false` by default, see below |
 
-Until all six variables above `PROCONNECT_ALLOW_INTEGRATION` are set, ProConnect is off and nothing changes: super admins keep their password, `/auth/proconnect/authorize/` answers 503. So the code can be deployed before the credentials exist; setting the variables (and restarting the API) is what makes ProConnect mandatory, and ends the super admins' password sessions at once.
+Until all six variables above `PROCONNECT_ALLOW_INTEGRATION` are set, ProConnect is off and nothing changes: everyone keeps the password, whatever the admin setting, `/auth/proconnect/authorize/` answers 503 and the setting cannot be turned on. So the code can be deployed before the credentials exist; setting the variables (and restarting the API) is what makes ProConnect mandatory for the super admins, and ends their password sessions at once.
 
 Adding a super admin: give the account the `SUPER_ADMIN` role, add its email to `PROCONNECT_SUPER_ADMIN_EMAILS`, restart the API. Removing one: the reverse; a listed email or a `SUPER_ADMIN` role left behind alone locks the account out.
 
@@ -126,7 +135,7 @@ Declaring the service at ProConnect:
 - integration: create the app on the [partner portal](https://partenaires.proconnect.gouv.fr/apps), credentials are immediate. Production: a [DataPass](https://datapass.api.gouv.fr/agent-connect-fs), then the [creation form](https://www.demarches-simplifiees.fr/commencer/demande-creation-fs-fca).
 - declare both URLs exactly as set above (the trailing slash matters), for each environment (preprod and production app domains).
 - leave the ID token and userinfo signing algorithm on RS256 (ES256 also works; HS256 is refused).
-- scopes used: `openid email`.
+- scopes used: `openid email`. PKCE (S256) is sent whenever the discovery document announces it, which ProConnect does.
 
 The integration platform lets anyone create an account with any email address (ProConnect Identité sandbox): pointed at a database with real super admin accounts, it would let anyone log in as them. The API therefore refuses an integration issuer when `ENVIRONMENT` is `preprod` or `production` (ProConnect then stays off), unless `PROCONNECT_ALLOW_INTEGRATION=true` is set on purpose (a database without real accounts). Preprod with real accounts should use the production platform, with the preprod URLs declared on the production service provider.
 

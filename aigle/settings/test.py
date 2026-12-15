@@ -16,6 +16,8 @@ REST_FRAMEWORK = {
         "login": None,
         "contact": None,
         "site_banner_login": None,
+        "proconnect": None,
+        "proconnect_login": None,
     },
 }
 
