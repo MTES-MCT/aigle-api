@@ -1428,6 +1428,20 @@ class ControlPlanParcelService:
         return objects
 
     @staticmethod
+    def parcel_geometries(rows: List[ControlPlanParcel]) -> Dict[int, dict]:
+        """Per parcel id, its cadastral outline as GeoJSON (the rows defer it)."""
+        parcel_ids = [row.parcel_id for row in rows if row.parcel_id]
+        if not parcel_ids:
+            return {}
+        return {
+            parcel_id: json.loads(geometry.geojson)
+            for parcel_id, geometry in Parcel.objects.filter(
+                id__in=parcel_ids
+            ).values_list("id", "geometry")
+            if geometry is not None
+        }
+
+    @staticmethod
     def _lock_proposal_row(plan_parcel: ControlPlanParcel, message: str):
         if plan_parcel.wave_id is None:
             raise Conflict(message)

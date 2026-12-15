@@ -239,6 +239,7 @@ class ControlPlanParcelSerializer(serializers.ModelSerializer):
             "status_changed_at",
             "from_waiting_list",
             "objects",
+            "geometry",
         ]
 
     wave_number = serializers.IntegerField(source="wave.number", default=None)
@@ -257,6 +258,8 @@ class ControlPlanParcelSerializer(serializers.ModelSerializer):
     # planned one (those the plan set « À contrôler »), else empty: [{uuid, detection_uuid,
     # object_type: {uuid, name, color}, validation_status, control_status, is_new, geometry}]
     objects = serializers.SerializerMethodField()
+    # the cadastral outline, on the planned section only (the follow-up map draws it)
+    geometry = serializers.SerializerMethodField()
 
     def get_commune(self, obj: ControlPlanParcel):
         if obj.commune is None:
@@ -296,6 +299,9 @@ class ControlPlanParcelSerializer(serializers.ModelSerializer):
         if "plan_objects" in self.context:
             return self.context["plan_objects"].get(obj.id, [])
         return self.context.get("live_objects", {}).get(obj.parcel_id, [])
+
+    def get_geometry(self, obj: ControlPlanParcel):
+        return self.context.get("parcel_geometries", {}).get(obj.parcel_id)
 
 
 def out_of_plan_detection_objects(parcel):

@@ -463,6 +463,9 @@ class ControlPlanParcelViewSet(ControlPlanViewSetMixin):
             )
         elif section == ControlPlanParcelSection.PLANNED:
             context["plan_objects"] = ControlPlanParcelService.plan_objects(page)
+            context["parcel_geometries"] = ControlPlanParcelService.parcel_geometries(
+                page
+            )
         return self.get_paginated_response(
             ControlPlanParcelSerializer(page, many=True, context=context).data
         )
