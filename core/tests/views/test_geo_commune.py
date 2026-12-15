@@ -20,9 +20,11 @@ from core.tests.fixtures.geo_data import (
     create_montpellier_mediterranee_epci,
 )
 from core.tests.fixtures.users import (
+    add_user_to_group,
     create_admin,
     create_regular_user,
     create_super_admin,
+    create_user_group,
 )
 
 
@@ -222,6 +224,48 @@ class GeoCommuneViewSetTests(BaseAPITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual({r["code"] for r in response.data}, {"34172"})
+
+    def test_point_filter_returns_the_commune_holding_it(self):
+        url = reverse("GeoCommuneViewSet-list")
+        response = self.client.get(url, {"lng": 3.88, "lat": 43.61})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual([r["code"] for r in response.data], ["34172"])
+
+    def test_point_filter_outside_every_commune_returns_nothing(self):
+        url = reverse("GeoCommuneViewSet-list")
+        response = self.client.get(url, {"lng": -30, "lat": 40})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data, [])
+
+    def test_point_filter_needs_both_coordinates(self):
+        url = reverse("GeoCommuneViewSet-list")
+        response = self.client.get(url, {"lng": 3.88})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertGreaterEqual(len(response.data), 8)
+
+    def test_point_filter_invalid_coordinate_returns_400(self):
+        url = reverse("GeoCommuneViewSet-list")
+        response = self.client.get(url, {"lng": "abc", "lat": 43.61})
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_point_filter_stays_in_the_user_scope(self):
+        user = create_regular_user(email="scoped@example.com")
+        add_user_to_group(user, create_user_group(geo_zones=[self.montpellier]))
+        self.authenticate_user(user)
+        url = reverse("GeoCommuneViewSet-list")
+
+        response = self.client.get(url, {"lng": 3.88, "lat": 43.61})
+        self.assertEqual([r["code"] for r in response.data], ["34172"])
+
+        # Nîmes, outside the user's territory
+        nimes = self.geo_data["communes"]["nimes"]
+        centroid = nimes.geometry.centroid
+        response = self.client.get(url, {"lng": centroid.x, "lat": centroid.y})
+        self.assertEqual(response.data, [])
 
 
 SIZE = 0.001
