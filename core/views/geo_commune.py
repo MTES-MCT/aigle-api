@@ -1,9 +1,11 @@
 from common.views.base import BaseViewSetMixin
-from django_filters import FilterSet, CharFilter
+from django.contrib.gis.geos import Point
+from django_filters import FilterSet, CharFilter, NumberFilter
 from rest_framework.decorators import action
 from rest_framework.response import Response
 
 from core.constants.detection import TYPE_CHANGE_RATES_MAX_COMMUNES
+from core.constants.geo import SRID
 from core.services.detection_type_overlap import DetectionTypeOverlapService
 from core.utils.permissions import SuperAdminRolePermission
 
@@ -28,10 +30,28 @@ class GeoCommuneFilter(FilterSet):
     regionsUuids = UuidInFilter(method="filter_regions")
     departmentsUuids = UuidInFilter(method="filter_departments")
     epcisUuids = UuidInFilter(method="filter_epcis")
+    # The commune holding a point (the map's address search), applied once both are given.
+    lng = NumberFilter(method="pass_")
+    lat = NumberFilter(method="pass_")
 
     class Meta:
         model = GeoCommune
         fields = ["q"]
+
+    def pass_(self, queryset, name, value):
+        return queryset
+
+    def filter_queryset(self, queryset):
+        queryset = super().filter_queryset(queryset)
+        lng = self.form.cleaned_data.get("lng")
+        lat = self.form.cleaned_data.get("lat")
+
+        if lng is None or lat is None:
+            return queryset
+
+        return self._scope_by_collectivity(queryset).filter(
+            geometry__intersects=Point(float(lng), float(lat), srid=SRID)
+        )
 
     def filter_regions(self, queryset, name, value):
         return self._scope_by_collectivity(queryset).filter(
