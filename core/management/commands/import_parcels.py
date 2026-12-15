@@ -104,7 +104,7 @@ def _build_parcel(
         id_parcellaire=properties["id"],
         prefix=properties["prefixe"],
         section=properties["section"],
-        num_parcel=int(properties["numero"]),
+        num_parcel=int(properties["numero"]) if properties["numero"] else None,
         contenance=properties.get("contenance") or 0,
         arpente=properties.get("arpente", False),
         geometry=geometry,
