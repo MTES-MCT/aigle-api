@@ -13,7 +13,7 @@ def log_event(info: str):
 class Command(BaseCommand):
     help = (
         "ProConnect exigé de tous les utilisateurs (on) ou des super-administrateurs "
-        "seulement (off), comme /admin/proconnect. Sans argument : l'état actuel. "
+        "seulement (off), comme « Connexion ProConnect » dans Utilisateurs. Sans argument : l'état actuel. "
         "Recours quand plus aucun super-administrateur ne peut se connecter."
     )
 

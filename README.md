@@ -103,7 +103,7 @@ During development, Django provides a browsable API at http://127.0.0.1:8000/. U
 
 Any existing, active AIGLE account can log in with [ProConnect](https://partenaires.proconnect.gouv.fr/docs/fournisseur-service) (OpenID Connect), matched by its email (case ignored; two accounts differing only by case match none). No account is ever created by a ProConnect login. Who **must** use it, once ProConnect is configured:
 - the super admins, always. A super admin is an account with the `SUPER_ADMIN` role **and** an email listed in `PROCONNECT_SUPER_ADMIN_EMAILS`: ProConnect needs both, and either one alone locks the account out. The list lives in the server environment, not in the repository, which is public;
-- every user, when a super admin turns it on in **Administration > Connexion ProConnect** (`/admin/proconnect`, `PUT /api/proconnect-settings/ {requiredForAllUsers}`, logged in the user action log). Turning it off gives the password back to everyone but the super admins.
+- every user, when a super admin turns it on in **Administration > Utilisateurs > Connexion ProConnect** (a modal on `/admin/users`, `PUT /api/proconnect-settings/ {requiredForAllUsers}`, logged in the user action log). Turning it off gives the password back to everyone but the super admins.
 
 For an account that must use ProConnect:
 - the password is refused (`POST /auth/jwt/create/`): with the same `INVALID_CREDENTIALS` as a wrong password while only the super admins are concerned, with `PROCONNECT_REQUIRED` for everyone (without checking the password) when it is required of all;

@@ -235,7 +235,7 @@ SIMPLE_JWT = {
 }
 
 # ProConnect (OpenID Connect), obligatoire pour les super-administrateurs, et pour tous
-# quand un super-administrateur l'active (/admin/proconnect) : inactif, et le mot de
+# quand un super-administrateur l'active (« Connexion ProConnect » dans Utilisateurs) : inactif, et le mot de
 # passe accepté pour tous, tant qu'une des variables manque. Les deux URLs
 # pointent sur le front et doivent être déclarées à l'identique chez ProConnect. Voir la
 # section ProConnect du README.
