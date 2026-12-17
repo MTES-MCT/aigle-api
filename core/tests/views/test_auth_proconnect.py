@@ -1,13 +1,14 @@
-"""Connexion ProConnect, obligatoire pour les super-administrateurs.
+"""Connexion ProConnect : ouverte à tout compte, obligatoire pour les super-administrateurs,
+et pour tous quand ProConnectSettings.required_for_all_users est activé.
 
-/auth/proconnect/ (empreintes des adresses), /auth/proconnect/authorize/ puis
-/auth/proconnect/login/, et le refus du mot de passe et des jetons émis sans ProConnect.
+/auth/proconnect/ (ce que propose la page de connexion), /auth/proconnect/authorize/ puis
+/auth/proconnect/login/, le refus du mot de passe et des jetons émis sans ProConnect, et
+/api/proconnect-settings/.
 
 ProConnect est simulé au niveau HTTP (découverte, JWKS, token, userinfo), avec des jetons
 signés par une clé RSA générée pour les tests.
 """
 
-import hashlib
 import json
 import time
 from unittest.mock import patch
@@ -17,16 +18,20 @@ import jwt
 import requests
 from cryptography.hazmat.primitives.asymmetric import rsa
 from django.core import signing
+from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.test import override_settings
 from django.urls import reverse
 from rest_framework import status
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from core.models.proconnect_settings import PROCONNECT_SETTINGS_ID, ProConnectSettings
 from core.models.user import User, UserRole
 from core.services.proconnect import (
     FLOW_SALT,
     LOGIN_METHOD_CLAIM,
     PROCONNECT_LOGIN_METHOD,
+    pkce_challenge,
 )
 from core.tests.base import BaseAPITestCase
 from core.tests.fixtures.users import (
@@ -96,6 +101,10 @@ class FakeProConnect:
         self.userinfo_overrides = {}
         self.userinfo_as_jwt = True
         self.token_response = None
+        self.pkce = True
+        # Le code_challenge de l'URL d'autorisation, que le token endpoint confronte au
+        # code_verifier comme le ferait ProConnect.
+        self.code_challenge = None
         self.calls = []
 
     def sign(self, claims, key=None, kid=None):
@@ -132,6 +141,11 @@ class FakeProConnect:
                     "userinfo_endpoint": f"{self.issuer}/userinfo",
                     "end_session_endpoint": f"{self.issuer}/session/end",
                     "jwks_uri": f"{self.issuer}/jwks",
+                    **(
+                        {"code_challenge_methods_supported": ["S256"]}
+                        if self.pkce
+                        else {}
+                    ),
                 }
             )
         if url == f"{self.issuer}/jwks":
@@ -153,6 +167,11 @@ class FakeProConnect:
         if url == f"{self.issuer}/token":
             if self.token_response is not None:
                 return self.token_response
+            verifier = kwargs["data"].get("code_verifier")
+            if (self.code_challenge or verifier) and (
+                not verifier or pkce_challenge(verifier) != self.code_challenge
+            ):
+                return FakeResponse(status_code=400, payload={"error": "invalid_grant"})
             return FakeResponse(
                 payload={"id_token": self.id_token(), "access_token": "pc-access"}
             )
@@ -183,10 +202,11 @@ class ProConnectTestCase(BaseAPITestCase):
 
         params = parse_qs(urlparse(response.data["authorization_url"]).query)
         self.proconnect.nonce = params["nonce"][0]
+        self.proconnect.code_challenge = params.get("code_challenge", [None])[0]
 
         return params["state"][0], response.data["flow"]
 
-    def login(self, state=None, flow=None, code="pc-code"):
+    def login(self, state=None, flow=None, code="pc-code", **extra):
         started_state, started_flow = self.start()
         return self.client.post(
             reverse("proconnect-login"),
@@ -194,6 +214,7 @@ class ProConnectTestCase(BaseAPITestCase):
                 "code": code,
                 "state": state or started_state,
                 "flow": flow or started_flow,
+                **extra,
             },
             format="json",
         )
@@ -223,18 +244,44 @@ class ProConnectAuthorizeTests(ProConnectTestCase):
         # ProConnect exige 32 caractères au moins, et refuse tout paramètre inconnu.
         self.assertGreaterEqual(len(params["state"]), 32)
         self.assertGreaterEqual(len(params["nonce"]), 32)
+        self.assertEqual(params["code_challenge_method"], "S256")
         self.assertEqual(
             set(params),
-            {"response_type", "client_id", "redirect_uri", "scope", "state", "nonce"},
+            {
+                "response_type",
+                "client_id",
+                "redirect_uri",
+                "scope",
+                "state",
+                "nonce",
+                "code_challenge",
+                "code_challenge_method",
+            },
         )
 
-    def test_flow_holds_the_state_and_nonce_of_the_url(self):
+    def test_flow_holds_the_state_nonce_and_pkce_verifier_of_the_url(self):
         response = self.authorize()
 
         params = parse_qs(urlparse(response.data["authorization_url"]).query)
         flow = signing.loads(response.data["flow"], salt=FLOW_SALT)
+        self.assertEqual(flow["state"], params["state"][0])
+        self.assertEqual(flow["nonce"], params["nonce"][0])
+        # RFC 7636 : 43 à 128 caractères, et seul son empreinte passe par l'URL.
+        self.assertTrue(43 <= len(flow["code_verifier"]) <= 128)
         self.assertEqual(
-            flow, {"state": params["state"][0], "nonce": params["nonce"][0]}
+            pkce_challenge(flow["code_verifier"]), params["code_challenge"][0]
+        )
+        self.assertNotIn(flow["code_verifier"], response.data["authorization_url"])
+
+    def test_no_pkce_when_proconnect_does_not_announce_it(self):
+        self.proconnect.pkce = False
+
+        response = self.authorize()
+
+        params = parse_qs(urlparse(response.data["authorization_url"]).query)
+        self.assertNotIn("code_challenge", params)
+        self.assertNotIn(
+            "code_verifier", signing.loads(response.data["flow"], salt=FLOW_SALT)
         )
 
     def test_each_start_draws_a_new_state(self):
@@ -382,6 +429,9 @@ class ProConnectLoginTests(ProConnectTestCase):
             self.login(code="the-code")
 
         data = post.call_args.kwargs["data"]
+        self.assertEqual(
+            pkce_challenge(data["code_verifier"]), self.proconnect.code_challenge
+        )
         self.assertEqual(data["grant_type"], "authorization_code")
         self.assertEqual(data["code"], "the-code")
         self.assertEqual(data["redirect_uri"], REDIRECT_URI)
@@ -397,7 +447,7 @@ class ProConnectLoginTests(ProConnectTestCase):
 
         self.assertEqual(self.login().status_code, status.HTTP_200_OK)
 
-    def test_regular_and_admin_users_are_refused(self):
+    def test_regular_and_admin_users_log_in_too(self):
         for user in [
             create_regular_user(email="agent@herault.gouv.fr"),
             create_admin(email="admin@herault.gouv.fr"),
@@ -405,9 +455,101 @@ class ProConnectLoginTests(ProConnectTestCase):
             with self.subTest(user_role=user.user_role):
                 self.proconnect.email = user.email
 
-                self.assertRefused(
-                    self.login(), status.HTTP_403_FORBIDDEN, "PROCONNECT_NOT_ALLOWED"
+                response = self.login()
+
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                self.client.credentials(
+                    HTTP_AUTHORIZATION=f"JWT {response.data['access']}"
                 )
+                me = self.client.get("/api/users/me/")
+                self.assertEqual(me.data["uuid"], str(user.uuid))
+                self.client.credentials()
+
+    def test_deactivated_user_is_refused(self):
+        user = create_regular_user(email="agent@herault.gouv.fr")
+        User.objects.filter(pk=user.pk).update(user_role=UserRole.DEACTIVATED)
+        self.proconnect.email = user.email
+
+        self.assertRefused(
+            self.login(), status.HTTP_403_FORBIDDEN, "ACCOUNT_DEACTIVATED"
+        )
+
+    def test_refused_account_gets_a_proconnect_logout_url(self):
+        """Sans quoi le bouton le reconnecterait au même compte ProConnect, en boucle."""
+        self.proconnect.email = "inconnu@agriculture.gouv.fr"
+
+        response = self.login()
+
+        url = urlparse(response.data["logout_url"])
+        self.assertEqual(
+            f"{url.scheme}://{url.netloc}{url.path}", f"{ISSUER}/session/end"
+        )
+
+    def test_pkce_verifier_must_match(self):
+        state, _ = self.start()
+        flow = signing.dumps(
+            {
+                "state": state,
+                "nonce": self.proconnect.nonce,
+                "code_verifier": "v" * 64,
+            },
+            salt=FLOW_SALT,
+        )
+
+        self.assertRefused(
+            self.login(state=state, flow=flow),
+            status.HTTP_400_BAD_REQUEST,
+            "PROCONNECT_FAILED",
+        )
+
+    def test_flow_from_before_pkce_still_logs_in(self):
+        """Une connexion lancée avant le déploiement, sans code_challenge ni verifier."""
+        self.proconnect.pkce = False
+
+        self.assertEqual(self.login().status_code, status.HTTP_200_OK)
+
+    def test_matching_iss_is_accepted(self):
+        self.assertEqual(self.login(iss=ISSUER).status_code, status.HTTP_200_OK)
+
+    def test_iss_of_another_provider_is_refused_before_any_exchange(self):
+        response = self.login(iss="https://evil.test/api/v2")
+
+        self.assertRefused(response, status.HTTP_400_BAD_REQUEST, "PROCONNECT_FAILED")
+        self.assertNotIn(("POST", f"{ISSUER}/token"), self.proconnect.calls)
+
+    def test_id_token_for_several_clients_must_name_us_as_azp(self):
+        for overrides in [
+            {"aud": [CLIENT_ID, "another-client"]},
+            {"aud": [CLIENT_ID, "another-client"], "azp": "another-client"},
+            {"azp": "another-client"},
+        ]:
+            with self.subTest(overrides=overrides):
+                self.proconnect.id_token_overrides = overrides
+
+                self.assertRefused(
+                    self.login(), status.HTTP_400_BAD_REQUEST, "PROCONNECT_FAILED"
+                )
+
+        self.proconnect.id_token_overrides = {
+            "aud": [CLIENT_ID, "another-client"],
+            "azp": CLIENT_ID,
+        }
+        self.assertEqual(self.login().status_code, status.HTTP_200_OK)
+
+    def test_signed_userinfo_for_another_client_or_issuer_is_refused(self):
+        for overrides in [
+            {"aud": "another-client"},
+            {"iss": "https://evil.test/api/v2"},
+        ]:
+            with self.subTest(overrides=overrides):
+                self.proconnect.userinfo_overrides = overrides
+
+                self.assertRefused(
+                    self.login(), status.HTTP_400_BAD_REQUEST, "PROCONNECT_FAILED"
+                )
+
+        self.proconnect.userinfo_overrides = {"aud": CLIENT_ID, "iss": ISSUER}
+        self.assertEqual(self.login().status_code, status.HTTP_200_OK)
 
     def test_listed_email_without_the_super_admin_role_is_refused(self):
         create_regular_user(email=LISTED_REGULAR_EMAIL)
@@ -429,21 +571,21 @@ class ProConnectLoginTests(ProConnectTestCase):
         self.proconnect.email = "inconnu@agriculture.gouv.fr"
 
         self.assertRefused(
-            self.login(), status.HTTP_403_FORBIDDEN, "PROCONNECT_NOT_ALLOWED"
+            self.login(), status.HTTP_403_FORBIDDEN, "PROCONNECT_NO_ACCOUNT"
         )
 
     def test_missing_email_is_refused(self):
         self.proconnect.userinfo_overrides = {"email": None}
 
         self.assertRefused(
-            self.login(), status.HTTP_403_FORBIDDEN, "PROCONNECT_NOT_ALLOWED"
+            self.login(), status.HTTP_403_FORBIDDEN, "PROCONNECT_NO_ACCOUNT"
         )
 
     def test_deleted_super_admin_is_refused(self):
         User.objects.filter(pk=self.super_admin.pk).update(deleted=True)
 
         self.assertRefused(
-            self.login(), status.HTTP_403_FORBIDDEN, "PROCONNECT_NOT_ALLOWED"
+            self.login(), status.HTTP_403_FORBIDDEN, "PROCONNECT_NO_ACCOUNT"
         )
 
     def test_inactive_super_admin_is_refused(self):
@@ -456,7 +598,7 @@ class ProConnectLoginTests(ProConnectTestCase):
         self.proconnect.email = SUPER_ADMIN_EMAIL.title()
 
         self.assertRefused(
-            self.login(), status.HTTP_403_FORBIDDEN, "PROCONNECT_NOT_ALLOWED"
+            self.login(), status.HTTP_403_FORBIDDEN, "PROCONNECT_NO_ACCOUNT"
         )
 
     def test_another_tab_state_is_refused_before_any_exchange(self):
@@ -598,10 +740,6 @@ class ProConnectLoginTests(ProConnectTestCase):
         self.assertEqual(self.proconnect.calls, [])
 
 
-def sha256(email):
-    return hashlib.sha256(email.encode()).hexdigest()
-
-
 def password_era_tokens(user):
     """Les jetons d'une connexion par mot de passe, d'avant l'obligation."""
     refresh = RefreshToken.for_user(user)
@@ -614,42 +752,45 @@ def proconnect_tokens(user):
     return str(refresh.access_token), str(refresh)
 
 
-@override_settings(**PROCONNECT_SETTINGS)
-class ProConnectEmailHashesTests(BaseAPITestCase):
-    def test_returns_the_hashes_of_the_listed_emails_only(self):
-        response = self.client.get(reverse("proconnect"))
-
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(
-            response.json(),
-            {
-                "emailHashes": sorted(
-                    [sha256(SUPER_ADMIN_EMAIL), sha256(LISTED_REGULAR_EMAIL)]
-                )
-            },
-        )
-        self.assertNotIn(SUPER_ADMIN_EMAIL, response.content.decode())
-
-    @override_settings(
-        PROCONNECT_SUPER_ADMIN_EMAILS=["Super.Admin@Agriculture.gouv.fr".lower()]
+def require_proconnect_for_all_users(required=True):
+    ProConnectSettings.objects.update_or_create(
+        id=PROCONNECT_SETTINGS_ID, defaults={"required_for_all_users": required}
     )
-    def test_hashes_are_taken_on_the_lowercased_email(self):
-        response = self.client.get(reverse("proconnect"))
 
-        self.assertEqual(response.data["email_hashes"], [sha256(SUPER_ADMIN_EMAIL)])
+
+@override_settings(**PROCONNECT_SETTINGS)
+class ProConnectStatusTests(BaseAPITestCase):
+    def status(self):
+        response = self.client.get(reverse("proconnect"))
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        return response.json()
+
+    def test_super_admins_only_by_default(self):
+        self.assertEqual(self.status(), {"enabled": True, "requiredForAllUsers": False})
+
+    def test_required_for_all_users(self):
+        require_proconnect_for_all_users()
+
+        self.assertEqual(self.status(), {"enabled": True, "requiredForAllUsers": True})
+
+    def test_names_no_account(self):
+        """Ni adresse ni empreinte : rien ne désigne un super-administrateur."""
+        body = self.client.get(reverse("proconnect")).content.decode()
+
+        self.assertNotIn("@", body)
+        self.assertNotIn("Hashes", body)
 
     @override_settings(PROCONNECT_CLIENT_ID="")
-    def test_empty_when_proconnect_is_not_configured(self):
-        """Inactif : le formulaire reste celui de tout le monde, mot de passe compris."""
+    def test_off_when_not_configured_whatever_the_setting(self):
+        require_proconnect_for_all_users()
+
         self.assertEqual(
-            self.client.get(reverse("proconnect")).data["email_hashes"], []
+            self.status(), {"enabled": False, "requiredForAllUsers": False}
         )
 
     @override_settings(PROCONNECT_SUPER_ADMIN_EMAILS=[])
     def test_empty_list_leaves_proconnect_inactive(self):
-        self.assertEqual(
-            self.client.get(reverse("proconnect")).data["email_hashes"], []
-        )
+        self.assertFalse(self.status()["enabled"])
         self.assertEqual(
             self.client.get(reverse("proconnect-authorize")).status_code,
             status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -803,3 +944,309 @@ class SuperAdminTokenTests(BaseAPITestCase):
 
         self.assertEqual(self.me(access).status_code, status.HTTP_200_OK)
         self.assertEqual(self.refresh(refresh).status_code, status.HTTP_200_OK)
+
+
+@override_settings(**PROCONNECT_SETTINGS)
+class RequiredForAllUsersTests(BaseAPITestCase):
+    """ProConnect exigé de tous : le mot de passe et ses sessions ne servent plus à rien."""
+
+    def setUp(self):
+        super().setUp()
+        self.agent = create_regular_user(
+            email="agent@herault.gouv.fr", password=PASSWORD
+        )
+        self.admin = create_admin(email="admin@herault.gouv.fr", password=PASSWORD)
+        require_proconnect_for_all_users()
+
+    def me(self, access):
+        self.client.credentials(HTTP_AUTHORIZATION=f"JWT {access}")
+        return self.client.get("/api/users/me/")
+
+    def refresh(self, refresh):
+        return self.client.post(
+            reverse("jwt-refresh"), {"refresh": refresh}, format="json"
+        )
+
+    def password_login(self, email, password=PASSWORD):
+        return self.client.post(
+            reverse("jwt-create"), {"email": email, "password": password}, format="json"
+        )
+
+    def test_password_is_refused_to_everyone_with_the_same_answer(self):
+        for email, password in [
+            (self.agent.email, PASSWORD),
+            (self.agent.email, "wrong-password"),
+            ("nobody@herault.gouv.fr", PASSWORD),
+        ]:
+            with self.subTest(email=email, password=password):
+                response = self.password_login(email, password)
+
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertEqual(response.data["code"], "PROCONNECT_REQUIRED")
+                self.assertNotIn("access", response.data)
+
+    def test_password_is_not_even_checked(self):
+        with patch.object(User, "check_password") as check_password:
+            self.password_login(self.agent.email)
+
+        check_password.assert_not_called()
+
+    def test_password_sessions_end(self):
+        for user in [self.agent, self.admin]:
+            with self.subTest(user_role=user.user_role):
+                access, refresh = password_era_tokens(user)
+
+                response = self.me(access)
+                self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+                self.assertEqual(response.data["detail"].code, "proconnect_required")
+                self.assertEqual(
+                    self.refresh(refresh).status_code, status.HTTP_401_UNAUTHORIZED
+                )
+
+    def test_proconnect_sessions_go_on(self):
+        access, refresh = proconnect_tokens(self.agent)
+
+        self.assertEqual(self.me(access).status_code, status.HTTP_200_OK)
+        self.assertEqual(self.refresh(refresh).status_code, status.HTTP_200_OK)
+
+    def test_password_sessions_work_again_once_disabled(self):
+        access, _ = password_era_tokens(self.agent)
+        require_proconnect_for_all_users(False)
+
+        self.assertEqual(self.me(access).status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            self.password_login(self.agent.email).status_code, status.HTTP_200_OK
+        )
+
+    @override_settings(PROCONNECT_CLIENT_SECRET="")
+    def test_no_effect_while_proconnect_is_not_configured(self):
+        access, _ = password_era_tokens(self.agent)
+
+        self.assertEqual(self.me(access).status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            self.password_login(self.agent.email).status_code, status.HTTP_200_OK
+        )
+
+    def test_password_reset_is_closed(self):
+        with patch("djoser.email.PasswordResetEmail.send") as send:
+            response = self.client.post(
+                reverse("user-reset-password"),
+                {"email": self.agent.email},
+                format="json",
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.data["code"], "PROCONNECT_REQUIRED")
+        send.assert_not_called()
+
+        response = self.client.post(
+            reverse("user-reset-password-confirm"),
+            {"uid": "x", "token": "y", "new_password": "N3w-pass-456!"},
+            format="json",
+        )
+        self.assertEqual(response.data["code"], "PROCONNECT_REQUIRED")
+
+    def test_password_reset_opens_again_once_disabled(self):
+        require_proconnect_for_all_users(False)
+
+        response = self.client.post(
+            reverse("user-reset-password"), {"email": self.agent.email}, format="json"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+
+
+@override_settings(**PROCONNECT_SETTINGS)
+class DeletedUserTests(BaseAPITestCase):
+    """Un compte supprimé dans l'admin (soft delete) perd tout accès, ProConnect ou non."""
+
+    def setUp(self):
+        super().setUp()
+        self.agent = create_regular_user(
+            email="agent@herault.gouv.fr", password=PASSWORD
+        )
+        self.password_tokens = password_era_tokens(self.agent)
+        self.proconnect_tokens = proconnect_tokens(self.agent)
+        User.objects.filter(pk=self.agent.pk).update(deleted=True)
+
+    def test_password_is_refused(self):
+        response = self.client.post(
+            reverse("jwt-create"),
+            {"email": self.agent.email, "password": PASSWORD},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.data["code"], "INVALID_CREDENTIALS")
+
+    def test_tokens_issued_before_the_deletion_are_refused(self):
+        for access, refresh in [self.password_tokens, self.proconnect_tokens]:
+            self.client.credentials(HTTP_AUTHORIZATION=f"JWT {access}")
+            self.assertEqual(
+                self.client.get("/api/users/me/").status_code,
+                status.HTTP_401_UNAUTHORIZED,
+            )
+            self.client.credentials()
+            self.assertEqual(
+                self.client.post(
+                    reverse("jwt-refresh"), {"refresh": refresh}, format="json"
+                ).status_code,
+                status.HTTP_401_UNAUTHORIZED,
+            )
+
+    @override_settings(PROCONNECT_CLIENT_ID="")
+    def test_also_while_proconnect_is_not_configured(self):
+        access, _ = self.password_tokens
+        self.client.credentials(HTTP_AUTHORIZATION=f"JWT {access}")
+
+        self.assertEqual(
+            self.client.get("/api/users/me/").status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+
+@override_settings(**PROCONNECT_SETTINGS)
+class DeactivatedUserRefreshTests(BaseAPITestCase):
+    def test_refresh_is_refused(self):
+        agent = create_regular_user(email="agent@herault.gouv.fr")
+        _, refresh = proconnect_tokens(agent)
+        User.objects.filter(pk=agent.pk).update(user_role=UserRole.DEACTIVATED)
+
+        response = self.client.post(
+            reverse("jwt-refresh"), {"refresh": refresh}, format="json"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+
+SETTINGS_URL = "/api/proconnect-settings/"
+
+
+@override_settings(**PROCONNECT_SETTINGS)
+class ProConnectSettingsViewTests(BaseAPITestCase):
+    def setUp(self):
+        super().setUp()
+        self.super_admin = create_super_admin(email=SUPER_ADMIN_EMAIL)
+
+    def as_super_admin(self):
+        access, _ = proconnect_tokens(self.super_admin)
+        self.client.credentials(HTTP_AUTHORIZATION=f"JWT {access}")
+
+    def put(self, required):
+        return self.client.put(
+            SETTINGS_URL, {"requiredForAllUsers": required}, format="json"
+        )
+
+    def test_unauthenticated_is_refused(self):
+        self.assertEqual(
+            self.client.get(SETTINGS_URL).status_code, status.HTTP_401_UNAUTHORIZED
+        )
+        self.assertEqual(self.put(True).status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_admin_and_regular_users_are_refused(self):
+        for user in [
+            create_regular_user(email="agent@herault.gouv.fr"),
+            create_admin(email="admin@herault.gouv.fr"),
+        ]:
+            with self.subTest(user_role=user.user_role):
+                access, _ = proconnect_tokens(user)
+                self.client.credentials(HTTP_AUTHORIZATION=f"JWT {access}")
+
+                self.assertEqual(
+                    self.client.get(SETTINGS_URL).status_code,
+                    status.HTTP_403_FORBIDDEN,
+                )
+                self.assertEqual(self.put(True).status_code, status.HTTP_403_FORBIDDEN)
+
+        self.assertFalse(ProConnectSettings.objects.exists())
+
+    def test_super_admin_reads_the_default(self):
+        self.as_super_admin()
+
+        response = self.client.get(SETTINGS_URL)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response.json(),
+            {
+                "requiredForAllUsers": False,
+                "enabled": True,
+                "configurationProblem": None,
+                "superAdminEmailsCount": 2,
+                "updatedAt": None,
+            },
+        )
+
+    def test_super_admin_requires_it_for_all_then_not(self):
+        self.as_super_admin()
+
+        response = self.put(True)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertTrue(response.data["required_for_all_users"])
+        self.assertIsNotNone(response.data["updated_at"])
+        self.assertTrue(
+            self.client.get(reverse("proconnect")).data["required_for_all_users"]
+        )
+
+        response = self.put(False)
+
+        self.assertFalse(response.data["required_for_all_users"])
+        self.assertEqual(ProConnectSettings.objects.count(), 1)
+
+    def test_change_is_logged_in_the_user_action_log(self):
+        from core.models.user_action_log import UserActionLog
+
+        self.as_super_admin()
+        self.put(True)
+
+        log = UserActionLog.objects.get()
+        self.assertEqual(log.user, self.super_admin)
+        self.assertIn("proconnect-settings", log.route)
+
+    def test_cannot_be_required_while_not_configured(self):
+        self.as_super_admin()
+
+        # La configuration disparaît : le super-administrateur garde sa session ProConnect
+        # le temps de la requête (requires_proconnect est faux, son jeton passe).
+        with override_settings(PROCONNECT_CLIENT_SECRET=""):
+            response = self.put(True)
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertIn("requiredForAllUsers", response.json())
+            self.assertFalse(ProConnectSettings.objects.exists())
+
+            get = self.client.get(SETTINGS_URL).json()
+            self.assertFalse(get["enabled"])
+            self.assertIn("client_secret", get["configurationProblem"])
+
+            # Désactiver reste possible.
+            self.assertEqual(self.put(False).status_code, status.HTTP_200_OK)
+
+    def test_invalid_body_is_rejected(self):
+        self.as_super_admin()
+
+        response = self.client.put(SETTINGS_URL, {}, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+
+@override_settings(**PROCONNECT_SETTINGS)
+class ProConnectForAllUsersCommandTests(BaseAPITestCase):
+    def test_turns_it_on_and_off(self):
+        call_command("proconnect_for_all_users", "on")
+        self.assertTrue(ProConnectSettings.objects.get().required_for_all_users)
+
+        call_command("proconnect_for_all_users", "off")
+        self.assertFalse(ProConnectSettings.objects.get().required_for_all_users)
+
+    def test_without_argument_changes_nothing(self):
+        call_command("proconnect_for_all_users")
+
+        self.assertFalse(ProConnectSettings.objects.exists())
+
+    @override_settings(PROCONNECT_ISSUER="")
+    def test_refuses_on_while_not_configured(self):
+        with self.assertRaises(CommandError):
+            call_command("proconnect_for_all_users", "on")
+
+        call_command("proconnect_for_all_users", "off")

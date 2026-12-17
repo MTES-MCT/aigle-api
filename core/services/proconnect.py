@@ -1,16 +1,21 @@
-"""Connexion ProConnect (OpenID Connect, flux « authorization code »).
+"""Connexion ProConnect (OpenID Connect, flux « authorization code » + PKCE).
 
-Le front porte la redirect URI : ProConnect y renvoie `code` et `state`, que le front
-transmet à l'API avec le `flow` reçu au départ. Ce `flow` signé contient le `state` et le
-`nonce` : l'API reste sans session, et le front le garde dans son sessionStorage, ce qui
-lie le retour de ProConnect à l'onglet qui a lancé la connexion.
+Le front porte la redirect URI : ProConnect y renvoie `code`, `state` et `iss`, que le
+front transmet à l'API avec le `flow` reçu au départ. Ce `flow` signé contient le
+`state`, le `nonce` et le `code_verifier` : l'API reste sans session, et le front le garde
+dans son sessionStorage, ce qui lie le retour de ProConnect à l'onglet qui a lancé la
+connexion.
 
-Obligatoire pour les super-administrateurs, réservé à eux : l'adresse renvoyée par
-ProConnect doit figurer dans PROCONNECT_SUPER_ADMIN_EMAILS et son compte avoir le rôle
-SUPER_ADMIN. Le mot de passe leur est refusé, ainsi que les jetons émis sans ProConnect
-(core/utils/authentication.py), dès que la configuration est complète.
+Tout compte AIGLE existant et actif peut se connecter avec ProConnect, par son adresse.
+Qui doit le faire (requires_proconnect), dès que la configuration est complète :
+- les super-administrateurs, toujours. Ils ont deux clés : le rôle SUPER_ADMIN et
+  l'adresse dans PROCONNECT_SUPER_ADMIN_EMAILS ; l'une sans l'autre bloque le compte ;
+- tout le monde, quand un super-administrateur l'active (ProConnectSettings).
+Pour eux le mot de passe est refusé, ainsi que les jetons émis sans ProConnect
+(core/utils/authentication.py).
 """
 
+import base64
 import hashlib
 import logging
 import secrets
@@ -27,6 +32,7 @@ from django.core.cache import cache
 from rest_framework import status
 from rest_framework_simplejwt.tokens import RefreshToken, Token
 
+from core.models.proconnect_settings import PROCONNECT_SETTINGS_ID, ProConnectSettings
 from core.models.user import User, UserRole
 
 logger = logging.getLogger(__name__)
@@ -43,14 +49,18 @@ CLOCK_LEEWAY_SECONDS = 30
 # Marque les jetons d'une connexion ProConnect ; les rotations du refresh la conservent.
 LOGIN_METHOD_CLAIM = "login_method"
 PROCONNECT_LOGIN_METHOD = "proconnect"
-PROCONNECT_REQUIRED_MESSAGE = "Les super-administrateurs se connectent avec ProConnect."
+PROCONNECT_REQUIRED_MESSAGE = "La connexion à AIGLE se fait avec ProConnect."
+PROCONNECT_REQUIRED_CODE = "PROCONNECT_REQUIRED"
 
 
 class ProConnectErrorCode:
     UNAVAILABLE = "PROCONNECT_UNAVAILABLE"
     FAILED = "PROCONNECT_FAILED"
+    # Super-administrateur à qui manque le rôle ou l'adresse dans la liste.
     NOT_ALLOWED = "PROCONNECT_NOT_ALLOWED"
+    NO_ACCOUNT = "PROCONNECT_NO_ACCOUNT"
     ACCOUNT_INACTIVE = "ACCOUNT_INACTIVE"
+    ACCOUNT_DEACTIVATED = "ACCOUNT_DEACTIVATED"
 
 
 class ProConnectError(Exception):
@@ -59,6 +69,9 @@ class ProConnectError(Exception):
         self.message = message
         self.code = code
         self.status_code = status_code
+        # Compte refusé après une connexion ProConnect réussie : sans fin de session,
+        # le bouton reconnecterait au même compte ProConnect sans rien demander.
+        self.logout_url: Optional[str] = None
 
 
 def unavailable(reason: str) -> ProConnectError:
@@ -143,23 +156,44 @@ def is_enabled() -> bool:
     return read_config()[1] is None
 
 
-def requires_proconnect(user: User) -> bool:
+def is_super_admin_account(user: User) -> bool:
     """Le rôle SUPER_ADMIN ou une adresse de la liste : l'un sans l'autre ne se connecte plus."""
-    if not is_enabled():
-        return False
-
     return (
         user.user_role == UserRole.SUPER_ADMIN
         or user.email.lower() in settings.PROCONNECT_SUPER_ADMIN_EMAILS
     )
 
 
+def is_required_for_all_users_setting() -> bool:
+    """Le choix des super-administrateurs, qu'il prenne effet ou non (ProConnect configuré).
+
+    Lu en base à chaque appel, sans cache : l'activer ferme les sessions par mot de passe
+    à la requête suivante, sur tous les workers."""
+    return bool(
+        ProConnectSettings.objects.filter(id=PROCONNECT_SETTINGS_ID)
+        .values_list("required_for_all_users", flat=True)
+        .first()
+    )
+
+
+def is_required_for_all_users() -> bool:
+    return is_enabled() and is_required_for_all_users_setting()
+
+
+def requires_proconnect(user: User) -> bool:
+    if not is_enabled():
+        return False
+
+    return is_super_admin_account(user) or is_required_for_all_users_setting()
+
+
 def is_proconnect_token(token: Token) -> bool:
     return token.get(LOGIN_METHOD_CLAIM) == PROCONNECT_LOGIN_METHOD
 
 
-def hash_email(email: str) -> str:
-    return hashlib.sha256(email.strip().lower().encode()).hexdigest()
+def pkce_challenge(verifier: str) -> str:
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
 def same(value, expected: str) -> bool:
@@ -219,6 +253,27 @@ def get_signing_key(metadata: dict, token: str):
     raise failed(f"aucune clé {kid!r} dans le JWKS")
 
 
+def check_optional_claims(claims: dict, config: ProConnectConfig) -> None:
+    """iss et aud d'une réponse userinfo signée : facultatifs, vérifiés s'ils y sont."""
+    if "iss" in claims and claims["iss"] != config.issuer:
+        raise failed(f"iss {claims['iss']!r} dans le userinfo")
+
+    if "aud" in claims:
+        audiences = (
+            claims["aud"] if isinstance(claims["aud"], list) else [claims["aud"]]
+        )
+        if config.client_id not in audiences:
+            raise failed(f"aud {claims['aud']!r} dans le userinfo")
+
+
+def check_authorized_party(claims: dict, config: ProConnectConfig) -> None:
+    """OIDC Core 3.1.3.7 : un id_token pour plusieurs clients doit nous désigner par azp."""
+    audiences = claims["aud"] if isinstance(claims["aud"], list) else [claims["aud"]]
+    azp = claims.get("azp")
+    if (len(audiences) > 1 or azp is not None) and azp != config.client_id:
+        raise failed(f"azp {azp!r} pour aud {claims['aud']!r}")
+
+
 def decode_jwt(metadata: dict, token: str, **kwargs) -> dict:
     try:
         return jwt.decode(
@@ -234,13 +289,48 @@ def decode_jwt(metadata: dict, token: str, **kwargs) -> dict:
 
 class ProConnectService:
     @staticmethod
-    def email_hashes() -> list[str]:
-        """Ce que le front compare à l'adresse saisie : la liste elle-même n'en sort pas."""
-        config, problem = read_config()
-        if problem:
-            return []
+    def status() -> dict:
+        """Ce que la page de connexion propose : rien ne dit qui est super-administrateur."""
+        enabled = is_enabled()
+        return {
+            "enabled": enabled,
+            "required_for_all_users": enabled and is_required_for_all_users_setting(),
+        }
 
-        return sorted(hash_email(email) for email in config.super_admin_emails)
+    @staticmethod
+    def get_settings() -> dict:
+        config, problem = read_config()
+        stored = ProConnectSettings.objects.filter(id=PROCONNECT_SETTINGS_ID).first()
+        return {
+            "required_for_all_users": bool(stored and stored.required_for_all_users),
+            "enabled": problem is None,
+            "configuration_problem": problem,
+            "super_admin_emails_count": len(config.super_admin_emails),
+            "updated_at": stored.updated_at if stored else None,
+        }
+
+    @staticmethod
+    def set_required_for_all_users(required: bool, user: Optional[User]) -> dict:
+        if required:
+            # Sans configuration le réglage serait sans effet, et prendrait effet sans
+            # prévenir le jour où elle serait complétée.
+            problem = read_config()[1]
+            if problem:
+                raise ValueError(
+                    "ProConnect n'est pas configuré sur ce serveur : impossible de "
+                    f"l'exiger pour tous ({problem})."
+                )
+
+        ProConnectSettings.objects.update_or_create(
+            id=PROCONNECT_SETTINGS_ID,
+            defaults={"required_for_all_users": required},
+        )
+        logger.warning(
+            "ProConnect %s pour tous les utilisateurs, par %s",
+            "exigé" if required else "n'est plus exigé",
+            user.email if user else "la ligne de commande",
+        )
+        return ProConnectService.get_settings()
 
     @staticmethod
     def start() -> dict:
@@ -248,24 +338,35 @@ class ProConnectService:
         config = get_config()
         metadata = get_metadata(config)
 
-        state = secrets.token_urlsafe(32)
-        nonce = secrets.token_urlsafe(32)
+        flow = {
+            "state": secrets.token_urlsafe(32),
+            "nonce": secrets.token_urlsafe(32),
+        }
         params = {
             "response_type": "code",
             "client_id": config.client_id,
             "redirect_uri": config.redirect_uri,
             "scope": SCOPE,
-            "state": state,
-            "nonce": nonce,
+            "state": flow["state"],
+            "nonce": flow["nonce"],
         }
+
+        # PKCE (RFC 7636), annoncé par ProConnect : un code intercepté ne s'échange pas
+        # sans le verifier, qui ne passe jamais par l'URL.
+        if "S256" in metadata.get("code_challenge_methods_supported", []):
+            flow["code_verifier"] = secrets.token_urlsafe(64)
+            params["code_challenge"] = pkce_challenge(flow["code_verifier"])
+            params["code_challenge_method"] = "S256"
 
         return {
             "authorization_url": f"{metadata['authorization_endpoint']}?{urlencode(params)}",
-            "flow": signing.dumps({"state": state, "nonce": nonce}, salt=FLOW_SALT),
+            "flow": signing.dumps(flow, salt=FLOW_SALT),
         }
 
     @staticmethod
-    def login(code: str, state: str, flow: str) -> ProConnectLogin:
+    def login(
+        code: str, state: str, flow: str, iss: Optional[str] = None
+    ) -> ProConnectLogin:
         config = get_config()
 
         try:
@@ -277,8 +378,14 @@ class ProConnectService:
         if not same(state, expected["state"]):
             raise failed("state différent de celui du flow")
 
+        # RFC 9207, contre la confusion entre fournisseurs : vérifié dès qu'il est rendu.
+        if iss and iss != config.issuer:
+            raise failed(f"iss {iss!r} au retour de ProConnect")
+
         metadata = get_metadata(config)
-        tokens = ProConnectService._exchange_code(config, metadata, code)
+        tokens = ProConnectService._exchange_code(
+            config, metadata, code, expected.get("code_verifier")
+        )
 
         id_token = tokens.get("id_token")
         access_token = tokens.get("access_token")
@@ -294,22 +401,28 @@ class ProConnectService:
         )
         if not same(id_claims["nonce"], expected["nonce"]):
             raise failed("nonce différent de celui du flow")
+        check_authorized_party(id_claims, config)
 
-        userinfo = ProConnectService._get_userinfo(metadata, access_token)
+        userinfo = ProConnectService._get_userinfo(config, metadata, access_token)
         if userinfo.get("sub") != id_claims["sub"]:
             raise failed("sub du userinfo différent de celui de l'id_token")
 
         email = (userinfo.get("email") or "").strip()
-        user = ProConnectService._get_allowed_user(config, email, userinfo)
+        try:
+            user = ProConnectService._get_allowed_user(config, email, userinfo)
+        except ProConnectError as error:
+            error.logout_url = ProConnectService._logout_url(config, metadata, id_token)
+            raise
 
         refresh = RefreshToken.for_user(user)
         # Avant d'en tirer l'access token, qui reprend les claims du refresh.
         refresh[LOGIN_METHOD_CLAIM] = PROCONNECT_LOGIN_METHOD
         update_last_login(None, user)
         logger.info(
-            "Connexion ProConnect de %s (idp_id=%s)",
+            "Connexion ProConnect de %s (idp_id=%s, acr=%s)",
             user.email,
             id_claims.get("idp_id"),
+            id_claims.get("acr"),
         )
 
         return ProConnectLogin(
@@ -319,18 +432,25 @@ class ProConnectService:
         )
 
     @staticmethod
-    def _exchange_code(config: ProConnectConfig, metadata: dict, code: str) -> dict:
+    def _exchange_code(
+        config: ProConnectConfig,
+        metadata: dict,
+        code: str,
+        code_verifier: Optional[str],
+    ) -> dict:
+        data = {
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": config.redirect_uri,
+            "client_id": config.client_id,
+            "client_secret": config.client_secret,
+        }
+        if code_verifier:
+            data["code_verifier"] = code_verifier
+
         try:
             response = requests.post(
-                metadata["token_endpoint"],
-                data={
-                    "grant_type": "authorization_code",
-                    "code": code,
-                    "redirect_uri": config.redirect_uri,
-                    "client_id": config.client_id,
-                    "client_secret": config.client_secret,
-                },
-                timeout=HTTP_TIMEOUT_SECONDS,
+                metadata["token_endpoint"], data=data, timeout=HTTP_TIMEOUT_SECONDS
             )
         except requests.RequestException as error:
             raise unavailable(f"token endpoint : {error}") from error
@@ -349,7 +469,9 @@ class ProConnectService:
             raise unavailable(f"token endpoint : {error}") from error
 
     @staticmethod
-    def _get_userinfo(metadata: dict, access_token: str) -> dict:
+    def _get_userinfo(
+        config: ProConnectConfig, metadata: dict, access_token: str
+    ) -> dict:
         try:
             response = requests.get(
                 metadata["userinfo_endpoint"],
@@ -363,11 +485,13 @@ class ProConnectService:
         # Signé (application/jwt) dès qu'un algorithme est choisi à la déclaration du
         # service. Le sub, comparé à celui de l'id_token, le rattache à la connexion.
         if response.headers.get("Content-Type", "").startswith("application/jwt"):
-            return decode_jwt(
+            claims = decode_jwt(
                 metadata,
                 response.text,
                 options={"verify_aud": False, "verify_iss": False, "require": ["sub"]},
             )
+            check_optional_claims(claims, config)
+            return claims
 
         try:
             return response.json()
@@ -375,42 +499,63 @@ class ProConnectService:
             raise unavailable(f"userinfo : {error}") from error
 
     @staticmethod
+    def _find_user(email: str) -> Optional[User]:
+        if not email:
+            return None
+
+        user = User.objects.filter(email=email, deleted=False).first()
+        if user is not None:
+            return user
+
+        # L'unicité de l'email en base respecte la casse : deux comptes ne différant que
+        # par elle laissent le choix ambigu, aucun n'est pris.
+        matches = list(User.objects.filter(email__iexact=email, deleted=False)[:2])
+        return matches[0] if len(matches) == 1 else None
+
+    @staticmethod
     def _get_allowed_user(config: ProConnectConfig, email: str, userinfo: dict) -> User:
-        user: Optional[User] = None
+        user = ProConnectService._find_user(email)
+        listed = email.lower() in config.super_admin_emails
 
-        if email.lower() in config.super_admin_emails:
-            user = User.objects.filter(email=email, deleted=False).first()
-            if user is None:
-                # L'unicité de l'email en base respecte la casse : deux comptes ne
-                # différant que par elle laissent le choix ambigu, aucun n'est pris.
-                matches = list(
-                    User.objects.filter(email__iexact=email, deleted=False)[:2]
-                )
-                user = matches[0] if len(matches) == 1 else None
-
-        if user is None or user.user_role != UserRole.SUPER_ADMIN:
-            if email.lower() not in config.super_admin_emails:
-                reason = "adresse absente de PROCONNECT_SUPER_ADMIN_EMAILS"
-            else:
-                reason = "aucun compte" if user is None else f"rôle {user.user_role}"
+        def refuse(reason: str, message: str, code: str) -> ProConnectError:
             logger.warning(
                 "Connexion ProConnect refusée pour %r (idp_id=%s) : %s",
                 email,
                 userinfo.get("idp_id"),
                 reason,
             )
-            raise ProConnectError(
-                "La connexion avec ProConnect est réservée aux super-administrateurs "
-                "d'Aigle, et ce compte ProConnect n'en fait pas partie.",
+            return ProConnectError(message, code, status.HTTP_403_FORBIDDEN)
+
+        if user is None:
+            raise refuse(
+                "aucun compte",
+                "Aucun compte AIGLE n'est associé à l'adresse de ce compte ProConnect.",
+                ProConnectErrorCode.NO_ACCOUNT,
+            )
+
+        # Les deux clés d'un super-administrateur, ou aucune : un compte promu sans être
+        # ajouté à la liste du serveur (ou l'inverse) est bloqué, pas rétrogradé.
+        if (user.user_role == UserRole.SUPER_ADMIN) != listed:
+            raise refuse(
+                f"rôle {user.user_role}, adresse "
+                f"{'présente dans' if listed else 'absente de'} "
+                "PROCONNECT_SUPER_ADMIN_EMAILS",
+                "Ce compte de super-administrateur n'est pas autorisé sur ce serveur.",
                 ProConnectErrorCode.NOT_ALLOWED,
-                status.HTTP_403_FORBIDDEN,
             )
 
         if not user.is_active:
-            raise ProConnectError(
+            raise refuse(
+                "compte inactif",
                 "Ce compte est inactif.",
                 ProConnectErrorCode.ACCOUNT_INACTIVE,
-                status.HTTP_403_FORBIDDEN,
+            )
+
+        if user.user_role == UserRole.DEACTIVATED:
+            raise refuse(
+                "compte désactivé",
+                "Votre compte est désactivé.",
+                ProConnectErrorCode.ACCOUNT_DEACTIVATED,
             )
 
         return user

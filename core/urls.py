@@ -20,7 +20,9 @@ from core.views.object_type import ObjectTypeViewSet
 from core.views.object_type_category import ObjectTypeCategoryViewSet
 from core.views.parcel import ParcelViewSet
 from core.views.path_validation_progress import PathValidationProgressView
+from core.views.proconnect_settings import ProConnectSettingsView
 from core.views.site_banner import SiteBannerLoginView, SiteBannerView
+from core.views.site_modal import SiteModalCurrentView, SiteModalView
 from core.views.run_command import CommandAsyncViewSet
 from core.views.statistics.ddtm_activity import (
     StatisticsDdtmActivityGroupsActivityView,
@@ -112,9 +114,20 @@ urlpatterns += [
     ),
     path("site-banner/", SiteBannerView.as_view(), name="SiteBannerView"),
     path(
+        "proconnect-settings/",
+        ProConnectSettingsView.as_view(),
+        name="ProConnectSettingsView",
+    ),
+    path(
         "site-banner/login/",
         SiteBannerLoginView.as_view(),
         name="SiteBannerLoginView",
+    ),
+    path("site-modal/", SiteModalView.as_view(), name="SiteModalView"),
+    path(
+        "site-modal/current/",
+        SiteModalCurrentView.as_view(),
+        name="SiteModalCurrentView",
     ),
     path("external/test/", ExternalAPITestView.as_view(), name="ExternalAPITestView"),
     path(

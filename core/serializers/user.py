@@ -1,3 +1,4 @@
+import secrets
 from djoser.serializers import UserSerializer as UserSerializerBase
 from django.contrib.auth import get_user_model
 from django.core.exceptions import PermissionDenied
@@ -67,14 +68,16 @@ class UserInputSerializer(UserSerializer):
         # passe par UserService qui valide les droits du demandeur.
         read_only_fields = []
 
-    password = serializers.CharField(write_only=True)
+    # Facultatif : sans lui le compte reçoit un mot de passe aléatoire, que personne ne
+    # connaît (ProConnect exigé de tous) ; « Mot de passe oublié » en donne un si besoin.
+    password = serializers.CharField(write_only=True, required=False)
     user_user_groups = UserUserGroupInputSerializer(many=True)
 
     def create(self, validated_data):
         from core.services.user import UserService
 
         user_user_groups = validated_data.pop("user_user_groups", None)
-        password = validated_data.pop("password")
+        password = validated_data.pop("password", None) or secrets.token_urlsafe(32)
 
         try:
             return UserService.create_user(

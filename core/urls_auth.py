@@ -1,10 +1,10 @@
 from django.urls import path
-from djoser.views import UserViewSet
 from rest_framework_simplejwt.views import TokenRefreshView, TokenVerifyView
 
 from core.views.auth import (
     CustomTokenObtainPairView,
     LogoutView,
+    PasswordUserViewSet,
     ProConnectAuthorizeView,
     ProConnectLoginView,
     ProConnectView,
@@ -29,17 +29,17 @@ urlpatterns = [
     path("proconnect/login/", ProConnectLoginView.as_view(), name="proconnect-login"),
     path(
         "users/reset_password/",
-        UserViewSet.as_view({"post": "reset_password"}),
+        PasswordUserViewSet.as_view({"post": "reset_password"}),
         name="user-reset-password",
     ),
     path(
         "users/reset_password_confirm/",
-        UserViewSet.as_view({"post": "reset_password_confirm"}),
+        PasswordUserViewSet.as_view({"post": "reset_password_confirm"}),
         name="user-reset-password-confirm",
     ),
     path(
         "users/set_password/",
-        UserViewSet.as_view({"post": "set_password"}),
+        PasswordUserViewSet.as_view({"post": "set_password"}),
         name="user-set-password",
     ),
 ]

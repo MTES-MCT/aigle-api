@@ -1,3 +1,4 @@
+from djoser.views import UserViewSet
 from rest_framework import status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
@@ -11,7 +12,13 @@ from core.serializers.auth import (
     CustomTokenObtainPairSerializer,
     ProConnectLoginInputSerializer,
 )
-from core.services.proconnect import ProConnectError, ProConnectService
+from core.services.proconnect import (
+    PROCONNECT_REQUIRED_CODE,
+    PROCONNECT_REQUIRED_MESSAGE,
+    ProConnectError,
+    ProConnectService,
+    is_required_for_all_users,
+)
 
 
 class CustomTokenObtainPairView(TokenObtainPairView):
@@ -51,25 +58,26 @@ class LogoutView(APIView):
 
 
 def proconnect_error_response(error: ProConnectError) -> Response:
-    return Response(
-        {"detail": error.message, "code": error.code}, status=error.status_code
-    )
+    body = {"detail": error.message, "code": error.code}
+    if error.logout_url:
+        body["logout_url"] = error.logout_url
+
+    return Response(body, status=error.status_code)
 
 
 class ProConnectView(APIView):
-    """Empreintes SHA-256 des adresses des super-administrateurs, vide si ProConnect est
-    inactif : le formulaire de connexion leur montre le bouton ProConnect à la place du mot
-    de passe, sans que le dépôt public ni le front ne contiennent les adresses."""
+    """Ce que la page de connexion propose : ProConnect seul, ProConnect et le mot de
+    passe, ou le mot de passe seul (ProConnect non configuré). Rien sur les comptes."""
 
     permission_classes = [AllowAny]
     authentication_classes = []
     # Chaque affichage du formulaire l'appelle : sous le seau "anon", que partagent les
-    # agents derrière une même IP, il épuiserait leurs réinitialisations de mot de passe,
-    # et un super-administrateur limité ne verrait plus le bouton. Réponse statique.
-    throttle_classes = []
+    # agents derrière une même IP, il épuiserait leurs réinitialisations de mot de passe.
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "proconnect"
 
     def get(self, request):
-        return Response({"email_hashes": ProConnectService.email_hashes()})
+        return Response(ProConnectService.status())
 
 
 class ProConnectAuthorizeView(APIView):
@@ -77,6 +85,9 @@ class ProConnectAuthorizeView(APIView):
 
     permission_classes = [AllowAny]
     authentication_classes = []
+    # Une connexion de chaque agent quand ProConnect est exigé de tous : pas sous "anon".
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "proconnect"
 
     def get(self, request):
         try:
@@ -90,8 +101,10 @@ class ProConnectLoginView(APIView):
 
     permission_classes = [AllowAny]
     authentication_classes = []
+    # Pas de force brute possible (il faut un code de ProConnect et un flow signé) : pas
+    # le seau "login" du mot de passe, trop étroit pour les agents derrière une même IP.
     throttle_classes = [ScopedRateThrottle]
-    throttle_scope = "login"
+    throttle_scope = "proconnect_login"
 
     def post(self, request):
         serializer = ProConnectLoginInputSerializer(data=request.data)
@@ -109,3 +122,24 @@ class ProConnectLoginView(APIView):
                 "logout_url": login.logout_url,
             }
         )
+
+
+class PasswordUserViewSet(UserViewSet):
+    """Les routes mot de passe de djoser, fermées quand ProConnect est exigé de tous : un
+    mot de passe n'y servirait à rien. La réponse est la même pour tous les comptes."""
+
+    def _proconnect_required(self):
+        return Response(
+            {"detail": PROCONNECT_REQUIRED_MESSAGE, "code": PROCONNECT_REQUIRED_CODE},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    def reset_password(self, request, *args, **kwargs):
+        if is_required_for_all_users():
+            return self._proconnect_required()
+        return super().reset_password(request, *args, **kwargs)
+
+    def reset_password_confirm(self, request, *args, **kwargs):
+        if is_required_for_all_users():
+            return self._proconnect_required()
+        return super().reset_password_confirm(request, *args, **kwargs)

@@ -1,0 +1,53 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "flat-type-hierarchy",
+        "value": "*",
+        "files": [
+          "venv/lib/python3.12/site-packages/debug_toolbar/templates/debug_toolbar/redirect.html"
+        ],
+        "createdAt": "2026-12-04T13:50:27.143Z",
+        "reason": "Claude: vendored third-party template in venv/ (Django / debug-toolbar package files reinstalled by pip), not project design"
+      },
+      {
+        "rule": "flat-type-hierarchy",
+        "value": "*",
+        "files": [
+          "venv/lib/python3.12/site-packages/django/views/templates/technical_500.html"
+        ],
+        "createdAt": "2026-12-04T13:50:27.161Z",
+        "reason": "Claude: vendored third-party template in venv/ (Django / debug-toolbar package files reinstalled by pip), not project design"
+      },
+      {
+        "rule": "low-contrast",
+        "value": "*",
+        "files": [
+          "venv/lib/python3.12/site-packages/django/views/templates/technical_500.html"
+        ],
+        "createdAt": "2026-12-04T13:50:27.174Z",
+        "reason": "Claude: vendored third-party template in venv/ (Django / debug-toolbar package files reinstalled by pip), not project design"
+      },
+      {
+        "rule": "undersized-ui-text",
+        "value": "*",
+        "files": [
+          "venv/lib/python3.12/site-packages/django/views/templates/technical_404.html"
+        ],
+        "createdAt": "2026-12-04T13:50:27.186Z",
+        "reason": "Claude: vendored third-party template in venv/ (Django / debug-toolbar package files reinstalled by pip), not project design"
+      },
+      {
+        "rule": "tight-leading",
+        "value": "*",
+        "files": [
+          "venv/lib/python3.12/site-packages/django/views/templates/default_urlconf.html"
+        ],
+        "createdAt": "2026-12-04T13:50:27.197Z",
+        "reason": "Claude: vendored third-party template in venv/ (Django / debug-toolbar package files reinstalled by pip), not project design"
+      }
+    ]
+  }
+}

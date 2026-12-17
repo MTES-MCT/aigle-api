@@ -1795,6 +1795,8 @@ class ControlPlanFollowUpTests(ControlPlanTestCase):
         self.assertEqual(planned_object["validationStatus"], "SUSPECT")
         self.assertTrue(planned_object["isNew"])
         self.assertEqual(planned_object["objectType"]["name"], "Cabane plan")
+        # the follow-up map outlines the parcel in its state's colour
+        self.assertEqual(row["geometry"]["type"], self.parcel.geometry.geom_type)
 
         # treated, it stays on its parcel: the follow-up shows it
         self._set_control(DetectionControlStatus.CONTROLLED_FIELD)
@@ -1955,6 +1957,7 @@ class ControlPlanFollowUpTests(ControlPlanTestCase):
         rows = self.section(self.plan["uuid"], "PLANNED")
 
         self.assertIsNone(rows[0]["parcelUuid"])
+        self.assertIsNone(rows[0]["geometry"])
         self.assertEqual(rows[0]["idParcellaire"], self.parcel.id_parcellaire)
 
     def test_closing_keeps_the_statuses(self):
